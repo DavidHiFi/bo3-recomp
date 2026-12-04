@@ -20,7 +20,8 @@ public class GpuSettings {
     static File dir(Context c) { return Installer.dataDir(c); }
 
     public static String choice(Context c) {
-        if (new File(dir(c), "use_custom_driver").exists() && customName(c) != null) return CUSTOM;
+        // (custom drivers are disabled: loading an arbitrary .zip shut some phones down. A leftover marker is removed.)
+        new File(dir(c), "use_custom_driver").delete();
         if (new File(dir(c), "use_stock_driver").exists()) return STOCK;
         if (new File(dir(c), "use_turnip").exists()) return TURNIP;
         return AUTO;
@@ -113,6 +114,28 @@ public class GpuSettings {
         Files.write(new File(d, "library.txt").toPath(), lib.getBytes(StandardCharsets.UTF_8));
         Files.write(new File(d, "name.txt").toPath(), name.getBytes(StandardCharsets.UTF_8));
         return name;
+    }
+
+    // ---- automatic recovery: a start that never showed a picture (gpu_state "starting") with the automatic
+    // driver choice moves one step down this ladder at the next start, without asking (vk.cpp reads
+    // "recovery_level"): 0 normal, 1 Turnip with TU_DEBUG=sysmem, 2 + noubwc,nolrz, 3 the phone's driver.
+    // Past the last step the player gets the driver dialog.
+    public static final int LADDER_MAX = 3;
+
+    public static int ladder(Context c) {
+        try {
+            return Integer.parseInt(new String(Files.readAllBytes(new File(dir(c), "recovery_level").toPath()), StandardCharsets.UTF_8).trim());
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    public static void setLadder(Context c, int level) {
+        File f = new File(dir(c), "recovery_level");
+        if (level <= 0) { f.delete(); return; }
+        try (FileOutputStream o = new FileOutputStream(f)) {
+            o.write((level + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) { }
     }
 
     public static String state(Context c) {

@@ -1,3 +1,4 @@
+#include "oncecall.h"
 #include "http.h"
 #include "log.h"
 
@@ -62,7 +63,7 @@ HttpResponse HttpRequest(const std::string& method, const std::string& url,
     return out;
 }
 
-#else
+#elif !defined(_WIN32) && !defined(BO3_IOS)   // (iOS: NSURLSession in ios_support.mm)
 #include <dlfcn.h>
 #include <mutex>
 
@@ -90,8 +91,8 @@ struct Curl
 Curl& Lib()
 {
     static Curl c;
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static HostOnceFlag once;
+    HostCallOnce(once, [] {
         void* h = dlopen("libcurl.so.4", RTLD_NOW);
         if (!h) h = dlopen("libcurl.so", RTLD_NOW);
         if (!h) { LogWarn("http: libcurl not found - cloud sync off"); return; }

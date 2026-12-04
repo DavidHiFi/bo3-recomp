@@ -24,3 +24,5 @@ bool SetupLocalComplete();
 // Linux: the installer window (installer_ui.cpp). 1 = installed, 0 = closed by the player,
 // -1 = no window possible (no font / renderer): the dialog wizard instead.
 int InstallerUiRun(bool zombies);
+// The desktop launcher window (AppRun: "bo3_mp --launcher"): play, account, server, settings, installation. 0 = closed.
+int LauncherUiRun();

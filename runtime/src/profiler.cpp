@@ -4,6 +4,14 @@
 // pointers go to bo3_profile.txt with /proc/self/maps (resolve with tools/profile_report.py).
 // BO3_PROFILE_STACKS=1 also records a call stack per sample (report: BO3_CALLERS=<function>).
 #include "profiler.h"
+#ifdef _WIN32
+// (the sampling profiler uses perf events and signals: Linux / Android only)
+void ProfilerAttachThisThread(bool) {}
+void ProfilerAttachHostThread(const char*) {}
+void ProfilerStartWatch() {}
+void ProfilerWatchAddress(uint32_t, double) {}
+#else
+#include "profiler.h"
 #include "log.h"
 #include "arch.h"
 
@@ -190,3 +198,4 @@ void ProfilerAttachHostThread(const char* name)
     const char* want = getenv("BO3_PROFILE_THREAD");
     if (want && !strcmp(want, name)) ProfilerAttachThisThread(true);
 }
+#endif   // !_WIN32

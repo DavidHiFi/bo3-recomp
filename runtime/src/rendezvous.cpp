@@ -8,22 +8,19 @@
 // for every destination), and from then on they are ordinary vnet peers - public match sessions,
 // QoS and game traffic go exactly as on a LAN.
 #include "account.h"
+#include "hostnet.h"
 #include "http.h"
 #include "json_mini.h"
 #include "log.h"
 
-#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <netinet/in.h>
 #include <set>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 using namespace json_mini;
@@ -68,7 +65,7 @@ uint32_t LocalIp()
         socklen_t l = sizeof(a);
         if (getsockname(s, (sockaddr*)&a, &l) == 0) ip = ntohl(a.sin_addr.s_addr);
     }
-    close(s);
+    HostClose(s);
     return ip;
 }
 
@@ -92,7 +89,7 @@ std::string IsoTime(time_t t)
 
 void Worker(std::string url, std::string key)
 {
-    pthread_setname_np(pthread_self(), "rendezvous");
+    HostThreadName("rendezvous");
     const bool noLanAddr = getenv("BO3_NET_NOLAN") && *getenv("BO3_NET_NOLAN") == '1';
     uint32_t pubIp = 0;
     uint16_t pubPort = 0;

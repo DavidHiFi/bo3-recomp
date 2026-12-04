@@ -9,27 +9,20 @@
 // ports 47600..47615 and the same ports on localhost) and learn each other's real endpoint.
 // BO3_PEERS="host:port,..." adds peers that broadcasts do not reach.
 #include "guest.h"
+#include "hostnet.h"
+#include "oncecall.h"
 #include "memory.h"
 #include "stubs.h"
 #include "write_watch.h"
 
-#include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <fcntl.h>
 #include <mutex>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <random>
 #include <string>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
@@ -100,7 +93,7 @@ uint32_t WsaFromErrno(int e)
     }
 }
 
-uint32_t Fail(int e = errno) { t_wsaError = WsaFromErrno(e); return SOCKET_ERROR; }
+uint32_t Fail(int e = HostNetErrno()) { t_wsaError = WsaFromErrno(e); return SOCKET_ERROR; }
 
 // Guest sockaddr_in: family is a big-endian u16; port and address are network order already.
 bool ToHostAddr(uint32_t g, uint32_t len, sockaddr_in& out)
@@ -249,16 +242,12 @@ void Deliver(uint32_t srcIp, uint16_t srcPort, uint16_t dstPort, const uint8_t* 
     uint16_t pt = htons(srcPort);
     memcpy(hdr, &ip, 4);
     memcpy(hdr + 4, &pt, 2);
-    iovec iov[2] = { { hdr, 6 }, { (void*)data, n } };
-    msghdr m{};
-    m.msg_iov = iov;
-    m.msg_iovlen = 2;
-    sendmsg(feed, &m, MSG_DONTWAIT | MSG_NOSIGNAL);   // full receive queue: dropped, like UDP
+    HostSend2(feed, hdr, 6, data, n);   // (full receive queue: dropped, like UDP)
 }
 
 void NetThread()
 {
-    pthread_setname_np(pthread_self(), "vnet");
+    HostThreadName("vnet");
     std::vector<uint8_t> buf(65536);
     auto lastAnnounce = std::chrono::steady_clock::now() - std::chrono::seconds(2);
     for (;;)
@@ -355,8 +344,8 @@ void NetThread()
 
 void NetInit()
 {
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static HostOnceFlag once;
+    HostCallOnce(once, [] {
         if (!NetEnabled()) return;
         std::random_device rd;
         s_vip = (10u << 24) | (rd() & 0x00FFFF00u) | (1u + rd() % 254u);   // last byte 1..254 (255 reads as broadcast)
@@ -376,7 +365,7 @@ void NetInit()
             a.sin_addr.s_addr = htonl(INADDR_ANY);
             if (bind(s_host, (sockaddr*)&a, sizeof(a)) == 0) { s_hostPort = p; break; }
         }
-        if (!s_hostPort) { LogWarn("net: no free UDP port in %u..%u - network off", kBasePort, kBasePort + kPortCount - 1); close(s_host); s_host = -1; return; }
+        if (!s_hostPort) { LogWarn("net: no free UDP port in %u..%u - network off", kBasePort, kBasePort + kPortCount - 1); HostClose(s_host); s_host = -1; return; }
         std::string peerList = getenv("BO3_PEERS") ? getenv("BO3_PEERS") : ConfigValue("peers");
         if (!peerList.empty())
         {
@@ -410,8 +399,8 @@ void NetInit()
 // Sends one datagram of a virtual socket (dst: host order IP; 255.255.255.255 = every peer).
 ssize_t VirtualSend(uint16_t srcPort, uint32_t dstIp, uint16_t dstPort, const uint8_t* data, size_t n)
 {
-    if (s_host < 0) { errno = ENETUNREACH; return -1; }
-    if (n > 65000) { errno = EMSGSIZE; return -1; }
+    if (s_host < 0) { HostSetNetErrno(ENETUNREACH); return -1; }
+    if (n > 65000) { HostSetNetErrno(EMSGSIZE); return -1; }
     if (dstIp == s_vip || (dstIp >> 24) == 127)
     {
         Deliver(s_vip, srcPort, dstPort, data, n);
@@ -469,7 +458,7 @@ GUEST_IMPORT(NetDll_socket)
     if (ARG(5) != 1 && NetEnabled() && s_host >= 0)
     {
         int sv[2];
-        if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) < 0) RETURN(Fail());
+        if (HostSocketPair(false, sv) < 0) RETURN(Fail());
         int big = 1 << 20;
         setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));
         setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
@@ -494,8 +483,8 @@ GUEST_IMPORT(NetDll_closesocket)
     auto it = s_sockets.find(ARG(4));
     if (it == s_sockets.end()) RETURN(Fail(EBADF));
     if (it->second.port) s_vports.erase(it->second.port);
-    close(it->second.fd);
-    if (it->second.feed >= 0) close(it->second.feed);
+    HostClose(it->second.fd);
+    if (it->second.feed >= 0) HostClose(it->second.feed);
     s_sockets.erase(it);
     RETURN(0);
 }
@@ -525,14 +514,12 @@ GUEST_IMPORT(NetDll_ioctlsocket)
     if (fd < 0) RETURN(Fail(EBADF));
     if (ARG(5) == 0x8004667E)   // FIONBIO
     {
-        int fl = fcntl(fd, F_GETFL);
-        fcntl(fd, F_SETFL, GuestRead32(ARG(6)) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK);
+        HostSetNonblock(fd, GuestRead32(ARG(6)) != 0);
         RETURN(0);
     }
     if (ARG(5) == 0x4004667F)   // FIONREAD: bytes of the next datagram (minus our address header)
     {
-        int n = 0;
-        ioctl(fd, FIONREAD, &n);
+        int n = HostAvail(fd);
         bool virt;
         { std::lock_guard lock(s_sockLock); virt = s_sockets[ARG(4)].virt; }
         if (virt) n = n > 6 ? n - 6 : 0;
@@ -622,11 +609,7 @@ uint32_t RecvVirtual(int fd, uint32_t buf, uint32_t len, uint32_t from, uint32_t
 {
     uint8_t hdr[6];
     WatchHostWrite hostWrite(buf, len);
-    iovec iov[2] = { { hdr, 6 }, { g_base + buf, len } };
-    msghdr m{};
-    m.msg_iov = iov;
-    m.msg_iovlen = 2;
-    ssize_t r = recvmsg(fd, &m, 0);
+    ssize_t r = HostRecv2(fd, hdr, 6, g_base + buf, len);
     if (r < 0) return Fail();
     if (r < 6) return 0;
     sockaddr_in a{};
@@ -722,11 +705,11 @@ GUEST_IMPORT(NetDll_connect)
         {
             // the Demonware lobby (LSP service): a stream pair, the other end served in-process
             int sv[2];
-            if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) RETURN(Fail());
-            int fl = fcntl(it->second.fd, F_GETFL);
-            close(it->second.fd);
+            if (HostSocketPair(true, sv) < 0) RETURN(Fail());
+            bool nb = HostGetNonblock(it->second.fd);
+            HostClose(it->second.fd);
             it->second.fd = sv[0];
-            if (fl & O_NONBLOCK) fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+            if (nb) HostSetNonblock(sv[0], true);
             Log("net: TCP connect to the Demonware lobby (%s:%u)", b, ntohs(a.sin_port));
             DwLobbyAccept(sv[1]);
             RETURN(0);

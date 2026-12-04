@@ -51,7 +51,7 @@ jobs:
           L=$(links 'linux'); A=$(links 'android|\.apk$')
           [ -n "$L" ] && post "$HOOK_LINUX" "$(jq -n --arg t "$NAME" --arg u "$URL" --arg l "$L" \
             '{embeds: [{title: "\($t) - Linux", url: $u, color: 16744448,
-              description: "\($l)\n\nDescomprimí el .tar.gz y seguí LEEME.txt (necesitás tu copia del juego)."}]}')"
+              description: "\($l)\n\nDale permiso de ejecución al AppImage y abrilo (necesitás tu copia del juego)."}]}')"
           [ -n "$A" ] && post "$HOOK_ANDROID" "$(jq -n --arg t "$NAME" --arg u "$URL" --arg l "$A" \
             '{embeds: [{title: "\($t) - Android", url: $u, color: 3066993,
               description: "\($l)\n\nInstalá el APK y copiá tu .iso + Title Update a la carpeta BO3Recomp del teléfono."}]}')"

@@ -3,10 +3,13 @@
 #include "log.h"
 #include "arch.h"
 
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <vector>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 
@@ -41,13 +44,29 @@ struct SpinLock
     ~SpinLock() { s_lock.clear(std::memory_order_release); }
 };
 
+#ifdef _WIN32
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+static void mprotect(void* a, size_t n, int prot) { HostProtect(a, n, prot); }
+#endif
+#ifdef _WIN32
+#define BO3_MPROTECT(a, n, pr) (mprotect(a, n, pr), 0)
+#else
+#define BO3_MPROTECT(a, n, pr) mprotect(a, n, pr)
+#endif
 void Protect(uint32_t g0, uint32_t g1, int prot)
 {
     uint32_t p0 = g0 << kShift, p1 = g1 << kShift;
-    mprotect(g_base + 0xA0000000u + p0, p1 - p0, prot);
-    mprotect(g_base + 0xC0000000u + p0, p1 - p0, prot);
-    uint32_t e0 = std::max(p0, 0x1000u);   // the 0xE0000000 view starts at physical 0x1000
-    if (p1 > e0) mprotect(g_base + 0xE0000000u + (e0 - 0x1000u), p1 - e0, prot);
+    int bad = BO3_MPROTECT(g_base + 0xA0000000u + p0, p1 - p0, prot);
+    bad |= BO3_MPROTECT(g_base + 0xC0000000u + p0, p1 - p0, prot);
+    uint32_t e0 = std::max(p0, kEViewSkew);   // the 0xE0000000 view starts at physical kEViewSkew
+    if (p1 > e0) bad |= BO3_MPROTECT(g_base + 0xE0000000u + (e0 - kEViewSkew), p1 - e0, prot);
+    if (bad)
+    {
+        static std::atomic<int> n{ 0 };
+        if (n++ < 10) LogWarn("memory: write tracking: mprotect failed (errno %d) for granules %u-%u prot %d", errno, g0, g1, prot);
+    }
 }
 
 bool ToPhys(uintptr_t host, uint32_t& phys)
@@ -56,7 +75,7 @@ bool ToPhys(uintptr_t host, uint32_t& phys)
     uint32_t a = uint32_t(host - uintptr_t(g_base));
     if (a < 0xC0000000u) phys = a - 0xA0000000u;
     else if (a < 0xE0000000u) phys = a - 0xC0000000u;
-    else phys = a - 0xE0000000u + 0x1000u;
+    else phys = a - 0xE0000000u + kEViewSkew;
     return phys < kPhysSize;
 }
 
@@ -276,30 +295,59 @@ void WatchRequestUpload(uint32_t phys, uint32_t size)
     if (!size || !WatchNeedsRequests()) return;
     uint32_t g0, g1;
     Range(phys, size, g0, g1);
-    PendingProtect pending;
-    SpinLock lock;
-    uint32_t prun = UINT32_MAX;
-    for (uint32_t g = g0; g <= g1; g++)
+    // Non-snooping GPU, no copy: PROTECT first, clean the CPU caches after (like WatchFlushForGpu). The other way round, a store
+    // landing between the clean and the protection (a video decoder rewriting a plane all the time) was neither seen nor
+    // cleaned: the GPU read stale lines (green rows in the menus' video). Copy mode keeps its copy under the lock.
+    static thread_local std::vector<std::pair<uint32_t, uint32_t>> cleanRuns;
+    cleanRuns.clear();
+    static thread_local std::vector<uint32_t> upList;
+    upList.clear();
     {
-        bool up = g < g1 && s_cpuDirty[g] && !s_gpuOwned[g] && !s_hostBusy[g] && s_prot[g].load(std::memory_order_relaxed) <= 1;
-        if (up)
+        PendingProtect pending;
+        SpinLock lock;
+        uint32_t prun = UINT32_MAX, crun = UINT32_MAX;
+        for (uint32_t g = g0; g <= g1; g++)
+        {
+            bool up = g < g1 && s_cpuDirty[g] && !s_gpuOwned[g] && !s_hostBusy[g] && s_prot[g].load(std::memory_order_relaxed) <= 1;
+            if (up)
+            {
+                if (s_gpuCopy) upList.push_back(g);
+                else if (crun == UINT32_MAX) crun = g;
+                s_cpuDirty[g] = 0;
+                s_copyStats += 1u << kShift;
+            }
+            if (!up && crun != UINT32_MAX) { cleanRuns.emplace_back(crun, g); crun = UINT32_MAX; }
+            // protect what went up (the next store marks it again)
+            bool arm = up && !s_prot[g].load(std::memory_order_relaxed);
+            if (arm) s_prot[g].store(3, std::memory_order_relaxed);
+            if (arm && prun == UINT32_MAX) prun = g;
+            if (!arm && prun != UINT32_MAX)
+            {
+                if (s_gpuCopy)   // (copy mode: protected right here, under the lock, before the copy below)
+                {
+                    Protect(prun, g, PROT_READ);
+                    for (uint32_t k = prun; k < g; k++) s_prot[k].store(1, std::memory_order_release);
+                }
+                else pending.Add(prun, g);
+                prun = UINT32_MAX;
+            }
+        }
+        for (uint32_t g : upList)   // (copy mode)
         {
             uint32_t off = g << kShift;
-            if (s_gpuCopy)
-            {
-                memcpy(s_gpuCopy + off, g_base + 0xA0000000u + off, 1u << kShift);
-                if (s_copyFlush) s_copyFlush(off, 1u << kShift);
-            }
-            else CleanDcache(g_base + 0xA0000000u + off, 1u << kShift);   // (non-snooping GPU: clean on request)
-            s_cpuDirty[g] = 0;
-            s_copyStats += 1u << kShift;
+            memcpy(s_gpuCopy + off, g_base + 0xA0000000u + off, 1u << kShift);
+            if (s_copyFlush) s_copyFlush(off, 1u << kShift);
         }
-        // protect what went up (the next store marks it again)
-        bool arm = up && !s_prot[g].load(std::memory_order_relaxed);
-        if (arm) s_prot[g].store(3, std::memory_order_relaxed);
-        if (arm && prun == UINT32_MAX) prun = g;
-        if (!arm && prun != UINT32_MAX) { pending.Add(prun, g); prun = UINT32_MAX; }
-    }
+    }   // (the lock is released and the protection applied here)
+    for (auto& r : cleanRuns) CleanDcache(g_base + 0xA0000000u + (r.first << kShift), size_t(r.second - r.first) << kShift);
+}
+
+void WatchCleanRange(uint32_t phys, uint32_t size)
+{
+    if (!size || !s_on || !s_gpuFlush || s_gpuCopy) return;
+    phys &= kPhysSize - 1;
+    size = std::min<uint32_t>(size, kPhysSize - phys);
+    CleanDcache(g_base + 0xA0000000u + phys, size);
 }
 
 void WatchFlushForGpu()

@@ -114,16 +114,15 @@ uint32_t GpuReadMem(uint32_t addrWithEndian)
 uint32_t ReadReg(uint32_t index) { return index < kRegCount ? GuestRead32(kMmioBase + index * 4) : 0; }
 }
 
-uint32_t GpuReg(uint32_t index) { return ReadReg(index); }
 uint64_t g_gpuConstGen = 0;
 std::atomic<uint64_t> g_vdSwaps{ 0 };
 std::atomic<int> g_vsyncHz{ getenv("BO3_FPS_LIMIT") ? std::clamp(atoi(getenv("BO3_FPS_LIMIT")), 30, 1000) : 60 };   // emulated vsync rate = frame rate limit
-void GpuSetFrameLimit(int hz) { g_vsyncHz = std::clamp(hz, 30, 1000); Log("gpu: frame rate limit %d", g_vsyncHz.load()); }
+void GpuSetFrameLimit(int hz) { g_vsyncHz = std::clamp(hz, 15, 1000);   // (15: the idle limit and the shader preload)
+    Log("gpu: frame rate limit %d", g_vsyncHz.load()); }
 int GpuFrameLimit() { return g_vsyncHz.load(); }
 double g_cpIdleMs = 0, g_cpWaitMs = 0, g_cpIntrMs = 0, g_cpIdleTotalMs = 0;   // CP thread time split (stats, renderer logs)
 uint64_t g_gpuConstDirty[3] = {};   // 16-register chunks of 0x4000..0x492F changed since the renderer looked
 const uint32_t* GpuRegsRaw() { return reinterpret_cast<const uint32_t*>(g_base + kMmioBase); }   // big-endian
-float GpuRegF(uint32_t index) { uint32_t v = ReadReg(index); float f; memcpy(&f, &v, 4); return f; }
 
 namespace
 {
@@ -787,7 +786,13 @@ void RecorderThread()
             auto ti = std::chrono::steady_clock::now();
             if (!idleSubmitted) { RendererSubmitPending(); idleSubmitted = true; }
             for (uint32_t i = 0; i < 4000 && q.head.load(std::memory_order_acquire) == rpos; i++) CpuRelax();
-            static const double stallMs = getenv("BO3_STALL_DUMP") ? atof(getenv("BO3_STALL_DUMP")) : 0;   // diagnostics
+#ifdef BO3_IOS
+            static const double stallDefault = 250;   // iPhone: long gaps (200-600 ms with the command processor idle) were seen in the logs - what the guest threads do then is logged
+#else
+            static const double stallDefault = 0;
+#endif
+            static const double stallMs = getenv("BO3_STALL_DUMP") ? atof(getenv("BO3_STALL_DUMP")) : stallDefault;   // diagnostics
+            static int dumps = 0;
             if (stallMs > 0)
             {
                 // poll instead of sleeping, and sample every guest thread once the gap is long
@@ -798,7 +803,7 @@ void RecorderThread()
                     if (!dumped && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti).count() > stallMs)
                     {
                         dumped = true;
-                        ThreadSampleAll("recorder idle");
+                        if (dumps++ < 40) ThreadSampleAll("recorder idle");
                     }
                 }
             }

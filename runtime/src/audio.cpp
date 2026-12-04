@@ -41,7 +41,7 @@ constexpr int kFrameBytes = kFrameSamples * 2 * sizeof(float);   // stereo float
 // On a phone the game's callback sometimes stalls for 30-45 ms (another game thread holding a
 // lock it needs, the thread preempted) - longer than the queue lasts, so it ran dry (sound cutting
 // out). There the queue starts at 53 ms and grows by 16 ms whenever it runs dry, up to 160 ms.
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(BO3_IOS)
 constexpr int kQueueFramesMin = 10, kQueueFramesMax = 30;
 #else
 constexpr int kQueueFramesMin = 3, kQueueFramesMax = 3;
@@ -96,6 +96,30 @@ void AudioThread(GuestThread& t)
         {
             // keep s_queueFrames queued: call the clients whenever the queue drains below it
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // Watchdog: a device that stopped consuming (the phone's audio route changed - headphones, Bluetooth,
+            // another app took audio focus - or the service restarted) leaves the queue full and nothing playing,
+            // with no error: all sound gone until the game restarts. Reopen the output when the queue does not
+            // move for a while.
+            {
+                static int lastQueued = -1;
+                static auto lastMove = std::chrono::steady_clock::now();
+                int q = SDL_GetAudioStreamQueued(s_stream);
+                auto now = std::chrono::steady_clock::now();
+                // (a paused device - the app in the background - is the system's business: SDL resumes it)
+                if (q != lastQueued || q == 0 || SDL_AudioStreamDevicePaused(s_stream)) { lastQueued = q; lastMove = now; }
+                else if (now - lastMove > std::chrono::milliseconds(1500))
+                {
+                    LogWarn("audio: the output stopped consuming (%d bytes queued for %lld ms) - reopening the device", q,
+                            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - lastMove).count());
+                    SDL_DestroyAudioStream(s_stream);
+                    s_stream = nullptr;
+                    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+                    OpenOutput();
+                    lastQueued = -1;
+                    lastMove = now;
+                    if (!s_stream) continue;
+                }
+            }
             int calls = 0;
             if (ticks > 200 && SDL_GetAudioStreamQueued(s_stream) == 0)
             {
@@ -142,6 +166,22 @@ void AudioThread(GuestThread& t)
                 Log("audio: %llu callbacks, %llu frames submitted, peak %.3f, mixing %.2f ms/frame (max %.1f), %llu empty-queue checks",
                     (unsigned long long)ticks, (unsigned long long)s_framesSubmitted.load(), s_peak, s_mixMs / double(frames), s_mixMaxMs,
                     (unsigned long long)s_starved);
+                // all sound gone while the mixer still runs (a multiplayer session on a phone: peak 0.000 from one moment on
+                // with the mixing time halved): the game's own audio threads stopped producing. Once, after ~10 s of
+                // silence that followed sound, write what every guest thread is doing / waiting for.
+                {
+                    static bool heard = false, sampled = false;
+                    static int silent = 0;
+                    if (s_peak > 0.002f) { heard = true; silent = 0; sampled = false; }
+                    else if (heard && ++silent >= 2 && !sampled)
+                    {
+                        sampled = true;
+                        LogWarn("audio: silence for %d s after sound - the game stopped producing it; thread states follow", silent * 5);
+#ifndef _WIN32
+                        ThreadSampleAll("audio silence");
+#endif
+                    }
+                }
                 s_peak = 0;
                 s_mixMs = s_mixMaxMs = 0;
                 s_starved = 0;

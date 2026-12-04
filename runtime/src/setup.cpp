@@ -521,7 +521,7 @@ bool AndroidStorageAccess(bool ask);   // below (JNI)
 #endif
 }
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(BO3_IOS)
 // ------------------------------------------------------------------------------ step by step
 // When the game's files are not where the installer looks, the first run of the AppImage (or of
 // the binary) asks for them one by one with the desktop's file dialogs (zenity, or kdialog).
@@ -644,7 +644,7 @@ bool SetupGameData()
 #endif
     Inputs in = FindInputs();
     Log("setup: %zu disc image(s), %zu title update(s), %zu DLC package(s) found", in.discs.size(), in.updates.size(), in.dlcs.size());
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(BO3_IOS)
     static const bool quiet = getenv("BO3_SETUP_YES") && *getenv("BO3_SETUP_YES") == '1';
     bool cpInstalled = Exists(std::string(kDlcDir) + "/A92CACF8DF6D9DB1C32970035A6B8B63B09C2F1641") &&
                        Exists(std::string(kDlcDir) + "/4FD64D1A99FF002F54CEE0FE922808E1D2D21A5341");

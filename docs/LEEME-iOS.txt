@@ -1,0 +1,23 @@
+BO3 Recomp para iPhone (experimental)
+=====================================
+
+Este paquete NO incluye el juego. Necesitás tu propia copia original de
+Call of Duty: Black Ops III para Xbox 360. La 0.2 es la última versión del proyecto.
+
+REQUISITOS
+- iPhone con iOS 16 o más nuevo. Probado solamente en un iPhone 15; en teléfonos con menos
+  memoria puede cerrarse.
+- Unos 16 GB libres para instalar.
+
+INSTALACIÓN
+1. El .ipa no está firmado: instalalo con Sideloadly, AltStore o iloader (lo firman con tu
+   Apple ID; con una cuenta gratis hay que renovarlo cada 7 días).
+2. Copiá a la app (app Archivos > En mi iPhone > Black Ops III, o desde la PC) la imagen del disco
+   (.iso o .zar), el Title Update (TU 8), los Compatibility Pack 1 y 2 y tus otros DLC.
+3. Abrí la app y en la instalación elegí cada archivo. Tarda varios minutos: no la cierres.
+
+JUGAR
+- Mando Bluetooth o mando en pantalla. El botón de opciones (se puede mover) cambia resolución,
+  FPS, sombras y controles.
+- La primera partida de cada mapa tiene tirones y objetos que tardan en aparecer mientras se
+  compilan los shaders.

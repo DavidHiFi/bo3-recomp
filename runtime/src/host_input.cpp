@@ -7,20 +7,24 @@
 //   G lethal (RB), Q tactical (LB), X specialist (LB+RB), 3-6 and arrows D-pad,
 //   Esc pause menu (START), Tab scoreboard (BACK), Enter accept (A), Backspace back (B).
 //   F10 releases/captures the mouse. (F1 video options, F11 / Alt+Enter fullscreen: video_options.cpp.)
-// BO3_MOUSE_SENS (default 1.0) scales mouse look. BO3_AUTOPRESS="5:START,8:A" presses
-// buttons at the given seconds (testing).
+// BO3_MOUSE_SENS (default 1.0) scales mouse look. BO3_AUTOPRESS="5:START,8:A,9:RT:0.05" presses
+// buttons at the given seconds (testing; the optional third field is how long it is held, 0.25 s by default).
 #include "host_input.h"
+#include <string>
+std::string ConfigValue(const char* key);   // xam.cpp
 #include "platform.h"
 #include "input.h"
 #include "log.h"
 #include "memory.h"
 #include "profiler.h"
 #include "video_options.h"
+#include "gpu/renderer.h"
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <atomic>
+#include <unistd.h>
 #include <mutex>
 #include <chrono>
 #include <cmath>
@@ -71,7 +75,7 @@ uint32_t ButtonByName(const std::string& n)
 
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - s_start).count(); }
 
-#ifdef BO3_INPUT_TOOLS   // (off: not in phone or release builds; -DBO3_INPUT_TOOLS for local tests)
+#if 1   // always built: costs nothing unless BO3_INPUT_RECORD / BO3_INPUT_REPLAY are set
 // Input recording / replay, to repeat a real play session in tests (times from process start):
 //   BO3_INPUT_RECORD=<file>  writes the pad state whenever it changes, and the touch look degrees
 //   BO3_INPUT_REPLAY=<file>  plays such a file back (merged with live input)
@@ -118,6 +122,11 @@ void RecordOrReplay(double t, HostPadState& st)
     {
         static size_t next = 0;
         static HostPadState cur;
+        // BO3_INPUT_REPLAY_DELAY=<seconds>: the recording starts that long after the process (slow PCs load the map later)
+        static const double delay = getenv("BO3_INPUT_REPLAY_DELAY") ? atof(getenv("BO3_INPUT_REPLAY_DELAY")) : 0.0;
+        // BO3_INPUT_REPLAY_FROM=<seconds of the recording>: skip what came before (the menus), then DELAY applies to what is left
+        static const double from = getenv("BO3_INPUT_REPLAY_FROM") ? atof(getenv("BO3_INPUT_REPLAY_FROM")) : 0.0;
+        t = t - delay + from;
         float yaw = 0, pitch = 0;
         for (; next < play.size() && play[next].t <= t; next++)
         {
@@ -146,6 +155,9 @@ void RecordOrReplay(double, HostPadState&) {}
 // on-screen controller (Android VirtualPad.java): merged with the physical gamepad
 std::atomic<uint32_t> s_vpButtons{ 0 };
 std::atomic<int32_t> s_vpAxes[6] = {};   // lx ly rx ry (int16 range), lt rt (0..255)
+
+std::atomic<bool> s_eventActivity{ false };   // any key / mouse / finger / pad event since the last update (idle frame rate)
+uint32_t s_realMouseMask = 0;   // touch builds: buttons of a real mouse (SDL_GetMouseState also reports the finger as a left button there)
 
 void SetCapture(bool on)
 {
@@ -284,6 +296,307 @@ void ValueTrack2(double t)
 // Field of view: the cg_fov dvar (name hash 0x31DCBADD, current value at +8, default at +0x28,
 // range 1..160) is read straight from the dvar by the camera, so the chosen FOV is written into
 // it. Found once by scanning the executable's dvar pool (MP and ZM differ).
+// BO3_DVAR_DUMP=<seconds>: logs the dvar pool around cg_fov (entries of 0x50 bytes: hash, flags, value ... default) - to find the
+// LOD / quality dvars by their values (diagnostics).
+// BO3_DVAR_SNAP=<dir>: every second, if <dir>/snap_trigger exists it is removed and the whole dvar pool is written to <dir>/snap_<n>.txt (one line per
+// entry: index, hash, the 20 words) - two snapshots around a change made in the game's own menus show which dvars (and which fields) it writes.
+void DvarSnap(double t)
+{
+    static const char* dir = getenv("BO3_DVAR_SNAP");
+    static double next = 0;
+    static int n = 0;
+    if (!dir || t < next) return;
+    next = t + 1.0;
+    std::string trig = std::string(dir) + "/snap_trigger";
+    if (access(trig.c_str(), F_OK) != 0) return;
+    unlink(trig.c_str());
+    uint32_t fov = 0;
+    for (uint32_t a = 0x83000000; a < 0x84A00000; a += 4)
+        if (GuestRead32(a) == 0x31DCBADD && GuestRead32(a + 4) == 0x200 && GuestRead32(a + 8) != 0) { fov = a; break; }
+    if (!fov) { Log("dvars: snapshot: cg_fov not found"); return; }
+    char path[512];
+    if (getenv("BO3_DVAR_SNAP_MEM"))   // the executable's data (0x82000000..0x84A00000), as it is, for diffing
+    {
+        snprintf(path, sizeof(path), "%s/mem_%d.bin", dir, n);
+        if (FILE* mf = fopen(path, "wb"))
+        {
+            std::vector<uint32_t> buf(0x1000);
+            for (uint32_t a = 0x82000000; a < 0x84A00000; a += 0x4000)
+            {
+                for (uint32_t k = 0; k < 0x1000; k++) buf[k] = GuestRead32(a + k * 4);
+                fwrite(buf.data(), 4, buf.size(), mf);
+            }
+            fclose(mf);
+        }
+    }
+    snprintf(path, sizeof(path), "%s/snap_%d.txt", dir, n++);
+    if (FILE* f = fopen(path, "w"))
+    {
+        for (int i = -4000; i <= 4000; i++)
+        {
+            uint32_t a = fov + i * 0x50;
+            if (a < 0x83000000 || a > 0x84A00000 || GuestRead32(a) == 0) continue;
+            fprintf(f, "%d %08X", i, GuestRead32(a));
+            for (uint32_t o = 4; o < 0x50; o += 4) fprintf(f, " %08X", GuestRead32(a + o));
+            fputc('\n', f);
+        }
+        fclose(f);
+        Log("dvars: snapshot written to %s", path);
+    }
+}
+
+void DvarDump(double t)
+{
+    static const char* e = getenv("BO3_DVAR_DUMP");
+    static bool done = false;
+    if (!e || done || t < atof(e)) return;
+    done = true;
+    uint32_t fov = 0;
+    for (uint32_t a = 0x83000000; a < 0x84A00000; a += 4)
+        if (GuestRead32(a) == 0x31DCBADD && GuestRead32(a + 4) == 0x200 && GuestRead32(a + 8) != 0) { fov = a; break; }
+    if (!fov) { Log("dvars: cg_fov not found"); return; }
+    Log("dvars: cg_fov at 0x%08X", fov);
+    {
+        int types[16] = {}, lo = 0, hi = 0, total = 0, valid = 0;
+        for (int i = -8000; i <= 8000; i++)
+        {
+            uint32_t a = fov + i * 0x50;
+            if (a < 0x83000000 || a > 0x84A00000) continue;
+            total++;
+            uint32_t fl = GuestRead32(a + 4), cb = GuestRead32(a + 0x10), nx = GuestRead32(a + 0x48);
+            if (GuestRead32(a) == 0 || cb < 0x82000000 || cb > 0x83000000 || nx < 0x83000000 || nx > 0x84A00000) continue;
+            valid++; types[(fl >> 8) & 15]++; lo = std::min(lo, i); hi = std::max(hi, i);
+        }
+        int nz[16] = {}, nzCb[16] = {}, nzNx[16] = {};
+        for (int i = -8000; i <= 8000; i++)
+        {
+            uint32_t a = fov + i * 0x50;
+            if (a < 0x83000000 || a > 0x84A00000 || GuestRead32(a) == 0) continue;
+            uint32_t fl = GuestRead32(a + 4), cb = GuestRead32(a + 0x10), nx = GuestRead32(a + 0x48);
+            nz[(fl >> 8) & 15]++;
+            if (cb >= 0x82000000 && cb <= 0x83000000) nzCb[(fl >> 8) & 15]++;
+            if (nx >= 0x83000000 && nx <= 0x84A00000) nzNx[(fl >> 8) & 15]++;
+        }
+        for (int k = 0; k < 16; k++) if (nz[k]) Log("dvars: nibble %d: %d nonzero-hash slots, %d with callback range, %d with next range", k, nz[k], nzCb[k], nzNx[k]);
+        Log("dvars: %d slots checked, %d look like dvars (index %d..%d); by type nibble: 0:%d 1:%d 2:%d 3:%d 4:%d 5:%d 6:%d 7:%d 8:%d", total, valid, lo, hi, types[0], types[1], types[2], types[3], types[4], types[5], types[6], types[7], types[8]);
+    }
+    for (int i = -400; i <= 400; i++)
+    {
+        uint32_t a = fov + i * 0x50;
+        if (GuestRead32(a) == 0) continue;
+        char line[400]; int n = snprintf(line, sizeof(line), "dvar %+d 0x%08X:", i, a);
+        for (uint32_t o = 0; o < 0x50; o += 4) n += snprintf(line + n, sizeof(line) - n, " %08X", GuestRead32(a + o));
+        Log("%s", line);
+        if (i >= -2 && i <= 6)   // what the pointers of the entry lead to
+            for (uint32_t o : { 0x10u, 0x48u })
+            {
+                uint32_t pp = GuestRead32(a + o);
+                if (pp < 0x80000000 || pp > 0xA0000000) continue;
+                char l2[300]; int m = snprintf(l2, sizeof(l2), "  ptr@+%02X 0x%08X:", o, pp);
+                for (uint32_t q = 0; q < 0x40; q += 4) m += snprintf(l2 + m, sizeof(l2) - m, " %08X", GuestRead32(pp + q));
+                Log("%s", l2);
+            }
+    }
+}
+
+// BO3_DVAR_FUZZ=<start s>,<window s>,<first>,<count>: finds the float dvars and, one at a time, sets each to its range's low and high
+// end for one window between two baseline windows, logging vertices / GPU time / fps per window - the dvars that cut the
+// vertex count (LOD scales and biases) stand out. Names are hashed in this build, so this is how they are found.
+void DvarFuzz(double t)
+{
+    static const char* e = getenv("BO3_DVAR_FUZZ");
+    if (!e) return;
+    static double start = 0, win = 3; static int first = 0, count = 100000;
+    struct Cand { uint32_t a, hash; float d, lo, hi; uint32_t loBits; bool isInt; };
+    static std::vector<Cand> cands;
+    static std::vector<float> ovr;      // BO3_DVAR_FUZZ_VALUES="v,v,.." test value per list entry (default: the range end)
+    static std::vector<int> order;       // candidate index per (baseline, test) pair; BO3_DVAR_FUZZ_LIST="k,k,..." x BO3_DVAR_FUZZ_REPEAT
+    static int step = -1;                 // 2 steps (baseline, test) per candidate variant
+    static double stepStart = 0;
+    static uint64_t v0 = 0, s0 = 0; static double g0 = 0;
+    static uint32_t saved[2]; static bool applied = false;
+    static bool init = false, finished = false;
+    if (finished) return;
+    if (!init)
+    {
+        sscanf(e, "%lf,%lf,%d,%d", &start, &win, &first, &count);
+        if (t < start) return;
+        init = true;
+        uint32_t fov = 0;
+        for (uint32_t a = 0x83000000; a < 0x84A00000; a += 4)
+            if (GuestRead32(a) == 0x31DCBADD && GuestRead32(a + 4) == 0x200 && GuestRead32(a + 8) != 0) { fov = a; break; }
+        if (!fov) { Log("fuzz: cg_fov not found"); finished = true; return; }
+        for (int i = -3000; i <= 3000; i++)
+        {
+            uint32_t a = fov + i * 0x50;
+            if (a < 0x83000000 || a > 0x84A00000 || GuestRead32(a) == 0) continue;
+            uint32_t fl = GuestRead32(a + 4), cb = GuestRead32(a + 0x10), nx = GuestRead32(a + 0x48);
+            (void)cb;
+            if ((fl & 0xF00) != 0x200 || (nx != 0 && (nx < 0x83000000 || nx > 0x84A00000)) || (getenv("BO3_DVAR_FUZZ_CLASS") && !strchr(getenv("BO3_DVAR_FUZZ_CLASS"), 'f'))) continue;
+            float d = ReadF(a + 8), mn = ReadF(a + 0x38), mx = ReadF(a + 0x3C);
+            if (!std::isfinite(d) || std::fabs(d) > 1e7f || (d != 0.0f && std::fabs(d) < 1e-6f)) continue;   // (junk slots decode as tiny / huge floats)
+            float lo = std::isfinite(mn) && mn > -1e30f ? mn : d * 0.1f - 1.0f;
+            float hi = std::isfinite(mx) && mx < 1e30f ? mx : d * 10.0f + 10.0f;
+            auto bitsOf = [](float f) { uint32_t b; memcpy(&b, &f, 4); return b; };
+            if (lo != d) cands.push_back({ a, GuestRead32(a), d, lo, d, bitsOf(lo), false });
+            if (hi != d) cands.push_back({ a, GuestRead32(a), d, hi, d, bitsOf(hi), false });
+        }
+        if (const char* cls = getenv("BO3_DVAR_FUZZ_CLASS"))   // "u": unbounded floats (flags 0x400), "i": integers (flags 0x600)
+            for (int i = -3000; i <= 3000; i++)
+            {
+                uint32_t a = fov + i * 0x50;
+                if (a < 0x83000000 || a > 0x84A00000 || GuestRead32(a) == 0) continue;
+                uint32_t fl = GuestRead32(a + 4), nx = GuestRead32(a + 0x48);
+                if (nx != 0 && (nx < 0x83000000 || nx > 0x84A00000)) continue;
+                if (strchr(cls, 'u') && (fl & 0xF00) == 0x400)
+                {
+                    float d = ReadF(a + 8);
+                    if (!std::isfinite(d) || std::fabs(d) > 1e7f || (d != 0.0f && std::fabs(d) < 1e-6f)) continue;
+                    for (float v : { d + 4.0f, d + 40.0f, d - 4.0f })
+                    { uint32_t b; memcpy(&b, &v, 4); cands.push_back({ a, GuestRead32(a), d, v, d, b, false }); }
+                }
+                if (strchr(cls, 'i') && (fl & 0xF00) == 0x600)
+                {
+                    int32_t d = int32_t(GuestRead32(a + 8)), mn = int32_t(GuestRead32(a + 0x38)), mx = int32_t(GuestRead32(a + 0x3C));
+                    if (mn > mx || d < mn || d > mx || std::abs(d) > 100000) continue;
+                    for (int64_t v : { int64_t(mn), int64_t(d) * 4 + 4, int64_t(mx) })
+                    {
+                        if (v < mn) v = mn;
+                        if (v > mx) v = mx;
+                        if (v == d || std::abs(v) > 100000) continue;
+                        cands.push_back({ a, GuestRead32(a), float(d), float(v), float(d), uint32_t(int32_t(v)), true });
+                    }
+                }
+            }
+        if (const char* l = getenv("BO3_DVAR_FUZZ_LIST"))
+        {
+            int rep = getenv("BO3_DVAR_FUZZ_REPEAT") ? std::max(1, atoi(getenv("BO3_DVAR_FUZZ_REPEAT"))) : 1;
+            for (const char* q = l; *q;)
+            {
+                int k = atoi(q);
+                if (*q == 'h')   // "hAD18E19E": the first candidate with that name hash (candidate numbers move between runs)
+                {
+                    uint32_t want = uint32_t(strtoul(q + 1, nullptr, 16));
+                    k = -1;
+                    for (size_t j = 0; j < cands.size(); j++) if (cands[j].hash == want) { k = int(j); break; }
+                    if (k < 0) k = 0;
+                }
+                for (int i = 0; i < rep; i++) order.push_back(k);
+                const char* c2 = strchr(q, ','); if (!c2) break; q = c2 + 1;
+            }
+            if (const char* vv = getenv("BO3_DVAR_FUZZ_VALUES"))
+            {
+                std::vector<float> vals;
+                for (const char* q = vv; *q;) { vals.push_back(float(atof(q))); const char* c2 = strchr(q, ','); if (!c2) break; q = c2 + 1; }
+                for (size_t i = 0; i < order.size(); i++) ovr.push_back(vals.empty() ? 0.0f : vals[std::min(vals.size() - 1, i / rep)]);
+            }
+            first = 0; count = int(order.size());
+        }
+        else for (int i = 0; i < int(cands.size()); i++) order.push_back(i);
+        Log("fuzz: %zu candidate settings, %zu steps, starting at %d", cands.size(), order.size(), first);
+        step = first * 2 - 1;   // (the first window below is a baseline)
+        stepStart = t; RendererTotals(&v0, &s0, &g0);
+        step = first * 2;
+        return;
+    }
+    if (t < stepStart + win) return;
+    uint64_t v1, s1; double g1; RendererTotals(&v1, &s1, &g1);
+    double frames = double(s1 - s0);
+    if (frames > 0)
+    {
+        int k = step / 2; bool test = step & 1;
+        const Cand& c = cands[order[std::min<size_t>(k, order.size() - 1)]];
+        Log("fuzz: k=%d hash=%08X %s value %g (default %g) frames %.0f vertices/frame %.0f gpu %.2f ms fps %.1f", order[std::min<size_t>(k, order.size() - 1)], c.hash, test ? "TEST" : "base", test ? (ovr.empty() ? c.lo : ovr[std::min<size_t>(k, ovr.size() - 1)]) : c.d, c.d,
+            frames, double(v1 - v0) / frames, (g1 - g0) / frames, frames / (t - stepStart));
+    }
+    // restore, then maybe apply the next test
+    if (applied)
+    {
+        const Cand& c = cands[order[std::min<size_t>(step / 2, order.size() - 1)]];
+        GuestWrite32(c.a + 8, saved[0]); GuestWrite32(c.a + 0x18, saved[1]);
+        applied = false;
+    }
+    step++;
+    if (step / 2 >= first + count || step / 2 >= int(order.size())) { Log("fuzz: done"); finished = true; return; }
+    if (step & 1)
+    {
+        const Cand& c = cands[order[step / 2]];
+        saved[0] = GuestRead32(c.a + 8); saved[1] = GuestRead32(c.a + 0x18);
+        uint32_t v = c.loBits; float f = c.isInt ? float(int32_t(c.loBits)) : c.lo; if (!ovr.empty()) { f = ovr[step / 2]; memcpy(&v, &f, 4); }
+        Log("fuzz: begin k=%d hash=%08X -> %g", order[step / 2], c.hash, f);
+        GuestWrite32(c.a + 8, v); GuestWrite32(c.a + 0x18, v);
+        applied = true;
+    }
+    stepStart = t; RendererTotals(&v0, &s0, &g0);
+}
+
+std::atomic<float> g_lodScale{ 1.0f };
+std::atomic<bool> g_lodTouched{ false };
+void HostInputSetLodScale(float scale) { g_lodScale = scale; g_lodTouched = true; }
+
+// BO3_DVAR_SET="<name hash hex>=<float>,...": keeps those dvars at the given values (the way the dvar fuzzing found them; also what
+// a quality setting would do). Applied from BO3_DVAR_SET_AFTER seconds (default 20) on, once the dvar pool exists.
+void DvarSet(double t)
+{
+    // The LOD option (video options "Modelos lejanos", ini lod_scale; HostInputSetLodScale): r_lodScaleRigid (dvar hash CA687E5C), how fast static
+    // models drop to their lower detail levels with distance. Measured in a Zombies replay: 4 -> ~10% fewer vertices, ~5% less GPU time; above 4
+    // it saturates. (The skinned scale and both biases had no effect.) The dvar names are hashed with FNV-1 (basis 0xE5770569, prime 0x1000193,
+    // lower case, the terminating NUL included: sub_822C3E30 in the game) - this is how r_lod* were identified.
+    static const char* e = getenv("BO3_DVAR_SET");
+    if (!e && !g_lodTouched.load()) return;   // (nothing asked: the game's own value stays)
+    static const double after = getenv("BO3_DVAR_SET_AFTER") ? atof(getenv("BO3_DVAR_SET_AFTER")) : 20.0;
+    static double next = 0;
+    struct Item { uint32_t hash, addr; float value; bool lod = false; };
+    static std::vector<Item> items;
+    static bool parsed = false, found = false;
+    if (t < after || t < next) return;
+    next = t + (getenv("BO3_DVAR_SET_AB") ? 0.25 : 1.0);
+    if (!parsed)
+    {
+        parsed = true;
+        if (!e) { items.push_back({ 0xCA687E5Cu, 0, 1.0f, true }); e = ""; }
+        for (const char* q = e; *q;)
+        {
+            items.push_back({ uint32_t(strtoul(q, nullptr, 16)), 0, 0.0f });
+            const char* eq = strchr(q, '='); if (!eq) break;
+            items.back().value = float(atof(eq + 1));
+            const char* c2 = strchr(q, ','); if (!c2) break; q = c2 + 1;
+        }
+    }
+    if (!found)
+    {
+        uint32_t fov = 0;
+        for (uint32_t a = 0x83000000; a < 0x84A00000; a += 4)
+            if (GuestRead32(a) == 0x31DCBADD && GuestRead32(a + 4) == 0x200 && GuestRead32(a + 8) != 0) { fov = a; break; }
+        if (!fov) return;
+        for (auto& it : items)
+            for (int i = -3000; i <= 3000 && !it.addr; i++)
+            {
+                uint32_t a = fov + i * 0x50;
+                if (a >= 0x83000000 && a <= 0x84A00000 && GuestRead32(a) == it.hash && (GuestRead32(a + 4) & 0xF00) == 0x200) it.addr = a;
+            }
+        for (auto& it : items) Log("dvar set: %08X %s (%g, default %g)", it.hash, it.addr ? "found" : "NOT found", it.lod ? g_lodScale.load() : it.value, it.addr ? ReadF(it.addr + 8) : 0.0f);
+        found = true;
+    }
+    // BO3_AB_TOGGLE (A/B inside one run, tools/ab_report.py): the values apply only in the [B] periods, the defaults in [A]
+    static const bool ab = getenv("BO3_AB_TOGGLE") != nullptr;
+    // BO3_DVAR_SET_AB=<seconds>: the values alternate with the defaults every that many seconds (logged as "dvar set: state B/A")
+    static const double abSecs = getenv("BO3_DVAR_SET_AB") ? atof(getenv("BO3_DVAR_SET_AB")) : 0.0;
+    static bool stateB = true;
+    if (abSecs > 0)
+    {
+        const bool b = (long(std::max(0.0, t - after) / abSecs) & 1) == 0;
+        if (b != stateB || t - after < 1.0) { stateB = b; Log("dvar set: state %s", b ? "B" : "A"); }
+    }
+    for (auto& it : items)
+    {
+        if (!it.addr) continue;
+        float want = (ab && !g_ab) || (abSecs > 0 && !stateB) ? ReadF(it.addr + 0x28) : it.lod ? g_lodScale.load() : it.value;
+        uint32_t v; memcpy(&v, &want, 4);
+        if (GuestRead32(it.addr + 8) != v) { GuestWrite32(it.addr + 8, v); GuestWrite32(it.addr + 0x18, v); }
+    }
+}
+
 void ApplyFov(double t)
 {
     static const bool on = getenv("BO3_FOV_EXPERIMENT") != nullptr;   // writing cg_fov had no visible effect yet
@@ -480,7 +793,15 @@ void HostInputInit()
             if (e == std::string::npos) e = s.size();
             std::string item = s.substr(p, e - p);
             size_t c = item.find(':');
-            if (c != std::string::npos) s_auto.push_back({ atof(item.substr(0, c).c_str()), ButtonByName(item.substr(c + 1)), false });
+            if (c != std::string::npos)
+            {
+                // "<seconds>:<button>[:<hold seconds>]"
+                std::string btn = item.substr(c + 1);
+                double hold = 0.25;
+                size_t c2 = btn.find(':');
+                if (c2 != std::string::npos) { hold = std::max(0.01, atof(btn.c_str() + c2 + 1)); btn.resize(c2); }
+                s_auto.push_back({ atof(item.substr(0, c).c_str()), ButtonByName(btn), false, hold });
+            }
             p = e + 1;
         }
     }
@@ -495,10 +816,27 @@ void HostInputNeutral() { InputSetPad(HostPadState{}); }
 
 void HostInputEvent(const SDL_Event& e)
 {
-    // Android build: only a physical gamepad (no keyboard / mouse / touch controls)
-    if (PlatformGamepadOnly() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
-                                  e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_WHEEL))
-        return;
+    switch (e.type)
+    {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_WHEEL: case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        s_eventActivity = true;
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (e.motion.which != SDL_TOUCH_MOUSEID && (e.motion.xrel != 0 || e.motion.yrel != 0)) s_eventActivity = true;
+        break;
+    default: break;
+    }
+    // Touch builds (Android / iOS): a real keyboard and mouse / trackpad work like on the desktop; the mouse events SDL makes up from
+    // finger touches are ignored (the on-screen controller handles the fingers)
+    if (PlatformTouchBuild() && (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_MOTION ||
+                                  e.type == SDL_EVENT_MOUSE_WHEEL))
+    {
+        const SDL_MouseID id = e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.which : e.type == SDL_EVENT_MOUSE_WHEEL ? e.wheel.which : e.button.which;
+        if (id == SDL_TOUCH_MOUSEID || id == SDL_PEN_MOUSEID) return;
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) s_realMouseMask |= SDL_BUTTON_MASK(e.button.button);
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_UP) s_realMouseMask &= ~SDL_BUTTON_MASK(e.button.button);
+    }
     switch (e.type)
     {
     case SDL_EVENT_GAMEPAD_ADDED:
@@ -525,7 +863,7 @@ void HostInputEvent(const SDL_Event& e)
             // direct look: degrees per mouse count (BO3_MOUSE_SENS scales; 0.022 deg/count x 2.5)
             std::lock_guard lock(s_lookLock);
             float k = 0.055f * s_sens;
-            if (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_RMASK) k *= 0.55f;   // aiming down sights
+            if ((PlatformTouchBuild() ? s_realMouseMask : SDL_GetMouseState(nullptr, nullptr)) & SDL_BUTTON_RMASK) k *= 0.55f;   // aiming down sights
             s_lookYaw += e.motion.xrel * k;    // degrees, consumed by the client look hook
             s_lookPitch += e.motion.yrel * k;
         }
@@ -546,6 +884,23 @@ void HostInputEvent(const SDL_Event& e)
 
 void HostInputUpdate()
 {
+    // A controller that was already connected when the game started gives no "added" event here (the launcher's SDL session consumed it, or the
+    // system reports it before the game's own SDL is up; iOS): look for it now and then until one is open
+    if (!s_pad)
+    {
+        static uint64_t nextScan = 0;
+        const uint64_t nowMs = SDL_GetTicks();
+        if (nowMs >= nextScan)
+        {
+            nextScan = nowMs + 1000;
+            int n = 0;
+            if (SDL_JoystickID* ids = SDL_GetGamepads(&n))
+            {
+                if (n > 0 && (s_pad = SDL_OpenGamepad(ids[0]))) Log("input: gamepad \"%s\" found at start", SDL_GetGamepadName(s_pad));
+                SDL_free(ids);
+            }
+        }
+    }
     HostPadState st;
     const bool* k = SDL_GetKeyboardState(nullptr);
     auto key = [&](SDL_Scancode sc) { return k[sc]; };
@@ -575,7 +930,7 @@ void HostInputUpdate()
     st.ry = int16_t((key(SDL_SCANCODE_I) - key(SDL_SCANCODE_K)) * 32767);
 
     // mouse buttons
-    SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
+    SDL_MouseButtonFlags mb = PlatformTouchBuild() ? SDL_MouseButtonFlags(s_realMouseMask) : SDL_GetMouseState(nullptr, nullptr);
     if (mb & SDL_BUTTON_LMASK) st.rightTrigger = 255;
     if (mb & SDL_BUTTON_RMASK) st.leftTrigger = 255;
     if (mb & (SDL_BUTTON_X1MASK | SDL_BUTTON_X2MASK | SDL_BUTTON_MMASK)) st.buttons |= PAD_RTHUMB;
@@ -647,7 +1002,56 @@ void HostInputUpdate()
             { SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_DPAD_UP }, { SDL_GAMEPAD_BUTTON_DPAD_DOWN, PAD_DPAD_DOWN },
             { SDL_GAMEPAD_BUTTON_DPAD_LEFT, PAD_DPAD_LEFT }, { SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PAD_DPAD_RIGHT },
             { SDL_GAMEPAD_BUTTON_GUIDE, PAD_GUIDE } };
-        for (auto& m : map) if (SDL_GetGamepadButton(s_pad, m.b)) st.buttons |= m.x;
+        // controllers whose A/B and X/Y sit the other way round (Nintendo layout, some Apple / third-party pads)
+        static const bool swapFace = []{
+            std::string v = ConfigValue("swap_face_buttons");
+#ifdef BO3_IOS
+            return v.empty() ? true : v == "1";
+#else
+            return v == "1";
+#endif
+        }();
+        for (auto& m : map)
+        {
+            SDL_GamepadButton b = m.b;
+            if (swapFace)
+            {
+                if (b == SDL_GAMEPAD_BUTTON_SOUTH) b = SDL_GAMEPAD_BUTTON_EAST;
+                else if (b == SDL_GAMEPAD_BUTTON_EAST) b = SDL_GAMEPAD_BUTTON_SOUTH;
+                else if (b == SDL_GAMEPAD_BUTTON_WEST) b = SDL_GAMEPAD_BUTTON_NORTH;
+                else if (b == SDL_GAMEPAD_BUTTON_NORTH) b = SDL_GAMEPAD_BUTTON_WEST;
+            }
+            if (SDL_GetGamepadButton(s_pad, b)) st.buttons |= m.x;
+        }
+        // Gyro aiming (optional, OFF by default): the gyroscope of a pad that has one (DualShock 4 / DualSense / Switch Pro) turns the view like the
+        // mouse does (degrees handed to the client look hook, so the menus stay still). bo3recomp.ini [input] gyro_aim=1 (or BO3_GYRO_AIM=1),
+        // gyro_sens (1.0), gyro_invert_y=1. SDL's gyro: rad/s about x (pitch, + = nose up) and y (yaw, + = turning left).
+        {
+            static const bool env = getenv("BO3_GYRO_AIM") != nullptr;
+            static SDL_Gamepad* armed = nullptr;
+            static double lastGyro = 0;
+            const bool want = env || ConfigValue("gyro_aim") == "1";
+            if (want && SDL_GamepadHasSensor(s_pad, SDL_SENSOR_GYRO))
+            {
+                if (armed != s_pad) { armed = s_pad; SDL_SetGamepadSensorEnabled(s_pad, SDL_SENSOR_GYRO, true); Log("input: gyro aiming on"); }
+                float g[3] = {};
+                const double nowG = Now();
+                const float dt = float(std::clamp(nowG - lastGyro, 0.0, 0.05));
+                lastGyro = nowG;
+                if (SDL_GetGamepadSensorData(s_pad, SDL_SENSOR_GYRO, g, 3))
+                {
+                    std::string ss = ConfigValue("gyro_sens");
+                    const float sens = ss.empty() ? 1.0f : std::clamp(float(atof(ss.c_str())), 0.1f, 5.0f);
+                    const float inv = ConfigValue("gyro_invert_y") == "1" ? -1.0f : 1.0f;
+                    const float k = 57.29578f * dt * 0.8f * sens;   // degrees for this frame
+                    auto dead = [](float v) { return std::fabs(v) < 0.03f ? 0.0f : v; };
+                    std::lock_guard lock(s_lookLock);
+                    s_lookYaw += -dead(g[1]) * k;
+                    s_lookPitch += -dead(g[0]) * k * inv;
+                }
+            }
+            else if (armed == s_pad && !want) { SDL_SetGamepadSensorEnabled(s_pad, SDL_SENSOR_GYRO, false); armed = nullptr; }
+        }
         auto axis = [&](SDL_GamepadAxis ax) { return SDL_GetGamepadAxis(s_pad, ax); };
         auto pick = [](int16_t x, int16_t y) { return std::abs(x) > std::abs(y) ? x : y; };
         st.lx = pick(st.lx, axis(SDL_GAMEPAD_AXIS_LEFTX));
@@ -674,6 +1078,10 @@ void HostInputUpdate()
 
     AnglePoke(t);
     ApplyFov(t);
+    DvarDump(t);
+    DvarSnap(t);
+    DvarFuzz(t);
+    DvarSet(t);
     // BO3_DUMP_AT=<seconds>,<addr>: dump 0x80 bytes as floats (diagnostics)
     if (static const char* da = getenv("BO3_DUMP_AT"); da)
     {
@@ -827,6 +1235,12 @@ void HostInputUpdate()
             if (ap.buttons & kRsDown) st.ry = -20000;
         }
         else if (t >= ap.t + ap.hold && !ap.done) { ap.done = true; Log("input: autopress %.1fs done", ap.t); }
+    {
+        // idle frame rate: a button, a pushed stick / trigger, or an event since the last update is activity
+        const bool pushed = st.buttons || std::abs(int(st.lx)) > 3000 || std::abs(int(st.ly)) > 3000 || std::abs(int(st.rx)) > 3000 ||
+                            std::abs(int(st.ry)) > 3000 || st.leftTrigger > 40 || st.rightTrigger > 40;
+        VideoOptionsIdleTick(s_eventActivity.exchange(false) || pushed);
+    }
     RecordOrReplay(t, st);
     InputSetPad(st);
 }
@@ -946,6 +1360,27 @@ void HostInputApplyMouseLook(uint32_t clientState, uint32_t cmd)
     static int nlog = 0;
     if (test && nlog++ % 10 == 0) Log("mouselook: view pitch %.2f delta pitch %.2f yaw delta %.2f += (%.3f, %.3f)", viewPitch, deltaPitch, deltaYaw, dpitch, -dyaw);
 }
+
+// On-screen controller entry points shared by the Android JNI glue below and the iOS touch view (ios_support.mm)
+void HostInputVirtualPad(uint32_t buttons, float lx, float ly, float rx, float ry, float lt, float rt)
+{
+    auto ax = [](float v) { return int32_t(std::clamp(v, -1.0f, 1.0f) * 32767.0f); };
+    s_vpAxes[0] = ax(lx); s_vpAxes[1] = ax(ly); s_vpAxes[2] = ax(rx); s_vpAxes[3] = ax(ry);
+    s_vpAxes[4] = int32_t(std::clamp(lt, 0.0f, 1.0f) * 255.0f);
+    s_vpAxes[5] = int32_t(std::clamp(rt, 0.0f, 1.0f) * 255.0f);
+    s_vpButtons = buttons & 0xFFFF;
+}
+// swipe-to-aim degrees (right / down positive), through the direct look path like the mouse
+void HostInputVirtualLook(float yaw, float pitch)
+{
+    if (!std::isfinite(yaw) || !std::isfinite(pitch)) return;
+    std::lock_guard lock(s_lookLock);
+    s_lookYaw += yaw / std::max(0.1f, s_yawRatio);
+    s_lookPitch += pitch;
+    s_recYaw += yaw;   // (BO3_INPUT_RECORD)
+    s_recPitch += pitch;
+}
+bool HostInputPadConnected() { return s_pad != nullptr; }
 
 #ifdef __ANDROID__
 #include <jni.h>

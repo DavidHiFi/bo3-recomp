@@ -81,7 +81,7 @@ PPC_FUNC(sub_822C09A0)
 {
     std::string name = ctx.r3.u32 ? GuestString(ctx.r3.u32) : "";
     Log("cinematic: play \"%s\" (flags 0x%X)", name.c_str(), ctx.r4.u32);
-    if (getenv("BO3_SKIP_INTRO") && name.find("Global_Logo") != std::string::npos)
+    if (VideoOptionsSkipIntro() && name.find("Global_Logo") != std::string::npos)
     {
         Log("cinematic: skipping intro movie");
         return;

@@ -34,6 +34,9 @@ bool WatchHandleFault(void* addr);
 // submission is cleaned from the CPU caches before the next one (WatchFlushForGpu, called right
 // before each vkQueueSubmit); clean granules are write-protected so the next store marks them.
 // By default only what the GPU reads is cleaned, when it is about to (WatchRequestUpload, as in copy
+// Cleans the CPU caches of a range whatever the dirty flags say (non-snooping GPU, no copy mode): for textures whose writes the
+// tracking is known to miss (the video decoder's planes).
+void WatchCleanRange(uint32_t phys, uint32_t size);
 // mode); BO3_FLUSH_ALL=1: every written granule before each submission (the old way).
 void WatchEnableGpuFlush();
 void WatchFlushForGpu();

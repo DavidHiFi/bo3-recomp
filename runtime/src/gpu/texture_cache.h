@@ -32,3 +32,5 @@ void TextureCacheDeferDestroy(const VkImageObj& img);
 
 // Forget every registered resolve image (the renderer is about to destroy them all).
 void TextureCacheClearResolves();
+
+void TextureCacheVideoStats(uint32_t out[4]);   // uploads / deferred / torn skips / forced of the video textures since the last call

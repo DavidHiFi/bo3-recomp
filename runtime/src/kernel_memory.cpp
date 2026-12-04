@@ -74,7 +74,7 @@ GUEST_IMPORT(MmFreePhysicalMemory) { g_physicalHeap.Free(ARG(4)); RETURN(0); }
 GUEST_IMPORT(MmQueryAddressProtect) { RETURN(PAGE_READWRITE); }
 GUEST_IMPORT(MmSetAddressProtect) { RETURN(0); }
 // 0xE0000000 view is offset by one page (see MemoryInit)
-GUEST_IMPORT(MmGetPhysicalAddress) { RETURN((ARG(3) & 0x1FFFFFFF) + (ARG(3) >= 0xE0000000 ? 0x1000 : 0)); }
+GUEST_IMPORT(MmGetPhysicalAddress) { RETURN((ARG(3) & 0x1FFFFFFF) + (ARG(3) >= 0xE0000000 ? kEViewSkew : 0)); }
 GUEST_IMPORT(MmMapIoSpace) { LogWarn("MmMapIoSpace(0x%X, 0x%X)", ARG(3), ARG(4)); RETURN(ARG(3)); }
 
 // MmQueryStatistics(MM_STATISTICS*): first field is the struct size.

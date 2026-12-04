@@ -4,7 +4,29 @@
 #include "loader.h"
 
 #include <pthread.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <pthread/qos.h>
+#endif
 #include <csignal>
+#include <cstring>
+#include <string>
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void* GetCurrentProcess();
+extern "C" __declspec(dllimport) void* GetCurrentThread();
+extern "C" __declspec(dllimport) int DuplicateHandle(void*, void*, void*, void**, unsigned long, int, unsigned long);
+static void ThreadRememberOsHandle(GuestThread& t)   // (GetThreadTimes needs a real handle: the calling thread's, duplicated)
+{
+    void* h = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0x0040 /* THREAD_QUERY_INFORMATION */, 0, 0)) t.osHandle = h;
+}
+#else
+static void ThreadRememberOsHandle(GuestThread&) {}
+#endif
 
 namespace
 {
@@ -43,15 +65,18 @@ static void ThreadEntry(std::shared_ptr<GuestThread> t)
     t_thread = t.get();
     t_threadRef = t;
     // Alternate signal stack so the crash handler works even if the host stack overflows.
+#ifndef _WIN32
     static thread_local std::vector<uint8_t> altStack(256 * 1024);
     stack_t ss{};
     ss.ss_sp = altStack.data();
     ss.ss_size = altStack.size();
     sigaltstack(&ss, nullptr);
+#endif
     char name[16];
     snprintf(name, sizeof(name), "guest-%u", t->id);
     pthread_setname_np(pthread_self(), name);
     t->pthread = pthread_self();
+    ThreadRememberOsHandle(*t);
 
     // Wait while suspended.
     {
@@ -176,14 +201,17 @@ std::shared_ptr<GuestThread> ThreadCreateHost(const char* name, std::function<vo
     t->host = std::thread([t, body, n] {
         t_thread = t.get();
         t_threadRef = t;
+#ifndef _WIN32
         static thread_local std::vector<uint8_t> altStack(256 * 1024);
         stack_t ss{};
         ss.ss_sp = altStack.data();
         ss.ss_size = altStack.size();
         sigaltstack(&ss, nullptr);
+#endif
         pthread_setname_np(pthread_self(), n.substr(0, 15).c_str());
         ThreadPlace(n.c_str());
         t->pthread = pthread_self();
+        ThreadRememberOsHandle(*t);
         t->ctx->fpscr.loadFromHost();
         body(*t);
     });
@@ -230,6 +258,79 @@ int RunMainThread(uint32_t entry)
     return int(t->exitCode);
 }
 
+// ---- CPU use per guest thread (the log's "threads:" line): where the cores go on a slow machine
+#ifdef _WIN32
+extern "C" __declspec(dllimport) int GetThreadTimes(void*, void*, void*, void*, void*);
+extern "C" __declspec(dllimport) int GetProcessTimes(void*, void*, void*, void*, void*);
+extern "C" __declspec(dllimport) void* GetCurrentProcess();
+static uint64_t FtNs(const uint64_t* a) { return *a * 100; }
+static uint64_t ThreadCpuNs(GuestThread& t)
+{
+    uint64_t c, e, k, u;
+    if (!t.osHandle || !GetThreadTimes(t.osHandle, &c, &e, &k, &u)) return 0;
+    return FtNs(&k) + FtNs(&u);
+}
+static uint64_t ProcessCpuNs()
+{
+    uint64_t c, e, k, u;
+    return GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u) ? FtNs(&k) + FtNs(&u) : 0;
+}
+#else
+static uint64_t ThreadCpuNs(GuestThread& t)
+{
+#ifdef __APPLE__
+    // (no per-thread CPU clock by pthread id on Apple platforms: the Mach thread's basic info has its user + system time)
+    if (!t.pthread) return 0;
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(t.pthread), THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &cnt) != KERN_SUCCESS) return 0;
+    return (uint64_t(info.user_time.seconds) + uint64_t(info.system_time.seconds)) * 1000000000ull +
+           (uint64_t(info.user_time.microseconds) + uint64_t(info.system_time.microseconds)) * 1000ull;
+#else
+    clockid_t cid;
+    timespec ts;
+    if (!t.pthread || pthread_getcpuclockid(t.pthread, &cid) != 0 || clock_gettime(cid, &ts) != 0) return 0;
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+#endif
+}
+static uint64_t ProcessCpuNs()
+{
+    timespec ts;
+    return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0 ? uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec) : 0;
+}
+#endif
+
+void ThreadCpuReport()
+{
+    static auto lastT = std::chrono::steady_clock::now();
+    static uint64_t lastProc = ProcessCpuNs();
+    const auto now = std::chrono::steady_clock::now();
+    const double wall = std::chrono::duration<double>(now - lastT).count();
+    if (wall < 4.0) return;
+    const uint64_t proc = ProcessCpuNs();
+    std::vector<std::pair<double, std::string>> rows;
+    {
+        std::lock_guard lock(s_threadsLock);
+        for (auto& t : s_threads)
+        {
+            const uint64_t ns = ThreadCpuNs(*t);
+            const double pct = ns > t->cpuPrevNs ? double(ns - t->cpuPrevNs) / (wall * 1e9) * 100.0 : 0.0;
+            t->cpuPrevNs = ns;
+            if (pct >= 3.0) rows.emplace_back(pct, (t->name.empty() ? "t" + std::to_string(t->id) : t->name));
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string line;
+    char b[96];
+    for (size_t i = 0; i < rows.size() && i < 9; i++) { snprintf(b, sizeof(b), " %s %.0f%%,", rows[i].second.c_str(), rows[i].first); line += b; }
+    Log("threads: process %.0f%% of one core (%u cores);%s", double(proc - lastProc) / (wall * 1e9) * 100.0, std::thread::hardware_concurrency(), line.c_str());
+    lastProc = proc;
+    lastT = now;
+}
+
+#ifdef _WIN32
+void ThreadSampleAll(const char*) {}   // (no signals: the stall sampler is Linux / Android only)
+#else
 static void OnSampleSignal(int, siginfo_t*, void* uc)
 {
     if (GuestThread* t = CurrentThread()) t->sampledRip = HostPc(uc);
@@ -275,11 +376,23 @@ void ThreadSampleAll(const char* why)
     }
 }
 
+#endif   // !_WIN32 (ThreadSampleAll)
+
 #ifdef __linux__
 #include <sched.h>
 #endif
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void* GetCurrentThread();
+extern "C" __declspec(dllimport) int SetThreadPriority(void*, int);
+#endif
 void ThreadPlace(const char* name)
 {
+#ifdef _WIN32
+    // The video decoder's worker threads (Bink "BinkAsy*", "Bink IO") decode a frame in slices: on a 2-core PC they got almost no time next to the
+    // game's own busy threads and the last slices of every frame arrived late (the lower quarter of a new video showed the previous one, green rows
+    // in the upper half). Above normal priority.
+    if (name && !strncmp(name, "Bink", 4)) SetThreadPriority(GetCurrentThread(), 1);
+#endif
 #ifdef __linux__
     // Android default (measured on a 2 big + 6 little phone in Zombies: +5-7% fps): the game's main,
     // render and GPU-recording threads on the fast cores, the rest away from them. BO3_BIG_THREADS=off
@@ -288,6 +401,10 @@ void ThreadPlace(const char* name)
     static const char* kBig = "Main,2_Backend,gpu-cp";
     static const char* kLittle = "JQ Worker,gpu-pm4,Stream,Database,Netchan,3_Server";
 #else
+    static const char* kBig = nullptr;
+    static const char* kLittle = nullptr;
+#endif
+#ifndef __linux__
     static const char* kBig = nullptr;
     static const char* kLittle = nullptr;
 #endif
@@ -345,6 +462,29 @@ void ThreadPlace(const char* name)
     cpu_set_t& set = toBig ? bigSet : littleSet;
     if (CPU_COUNT(&set) == 0) return;
     if (sched_setaffinity(0, sizeof(set), &set) == 0) Log("thread \"%s\" kept on the %s cores", name, toBig ? "big" : "little");
+#elif defined(__APPLE__)
+    // iOS (A16: 2 performance + 4 efficiency cores): the game's main, render and command-recording threads (the same names Android keeps on the big
+    // cores) ask for the highest QoS class, which the scheduler runs on the performance cores. The worker threads keep the default class
+    // (BO3_LITTLE_THREADS=<names> would give some of them the utility class, for experiments). BO3_BIG_THREADS=off turns it off.
+    static const bool off = getenv("BO3_BIG_THREADS") && strcmp(getenv("BO3_BIG_THREADS"), "off") == 0;
+    static const char* big = getenv("BO3_BIG_THREADS") ? getenv("BO3_BIG_THREADS") : "Main,2_Backend,gpu-cp";
+    static const char* little = getenv("BO3_LITTLE_THREADS");
+    if (off || !name) return;
+    auto listed = [&](const char* list) {
+        if (!list) return false;
+        std::string l = list;
+        for (size_t p = 0; p <= l.size();)
+        {
+            size_t c = l.find(',', p);
+            std::string item = l.substr(p, c == std::string::npos ? std::string::npos : c - p);
+            if (!item.empty() && strncmp(name, item.c_str(), item.size()) == 0) return true;
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+        return false;
+    };
+    if (listed(big)) { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); Log("thread \"%s\": user-interactive QoS (performance cores)", name); }
+    else if (listed(little)) { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); Log("thread \"%s\": utility QoS (efficiency cores)", name); }
 #else
     (void)name;
 #endif

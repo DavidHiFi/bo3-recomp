@@ -1,11 +1,16 @@
 #pragma once
+#include <atomic>
+#include <string>
 #include <vector>
 // Renderer interface used by the command processor (gpu.cpp).
 #include <cstdint>
 
 // Register file access (owned by gpu.cpp).
-uint32_t GpuReg(uint32_t index);
-float GpuRegF(uint32_t index);
+#include "../memory.h"
+#include <cstring>
+// (inline: the recorder reads dozens of registers per draw; a call into gpu.cpp each time cost ~5% of the thread)
+inline uint32_t GpuReg(uint32_t index) { return index < 0x6000 ? GuestRead32(0x7FC80000u + index * 4) : 0; }
+inline float GpuRegF(uint32_t index) { uint32_t v = GpuReg(index); float f; memcpy(&f, &v, 4); return f; }
 const uint32_t* GpuRegsRaw();
 extern uint64_t g_gpuConstDirty[3];   // dirty 16-register chunks of 0x4000..0x492F (renderer clears)     // the register file (guest MMIO mirror, big-endian dwords)
 extern uint64_t g_gpuConstGen;    // bumped when a constant/fetch/bool/loop register changes
@@ -44,7 +49,16 @@ bool AbOld(const char* name);
 extern bool g_computeDispatched;   // set by compute dispatches (graphics push constants must be re-sent)
 // Performance overlay: 0 off, 1 FPS, 2 detailed (any thread).
 void RendererSetOverlay(int mode);
+// The game opened the zone files of a map ("zm_zod", "mp_combine"; "" = back in the menus): names it for the per-map pipeline list and, with
+// the shader preload on, holds the calling (stream) thread until its pipelines are built.
+void RendererMapZone(const std::string& map);
+// Upscaling when the game renders below the screen: 0 = linear blit, 1 = AMD FidelityFX Super Resolution 1 (fsr.cpp).
+void RendererSetFsr(int mode);
 int RendererOverlay();
 // Frame rate limit (30..240): rate of the emulated vsync interrupt the game paces on (gpu.cpp).
 void GpuSetFrameLimit(int hz);
 int GpuFrameLimit();
+
+// Logs the newest draws (breadcrumbs) - called when Vulkan reports a lost device.
+void RendererDumpBreadcrumbs();
+void RendererTotals(uint64_t* verts, uint64_t* swaps, double* gpuMs);   // diagnostics

@@ -4,7 +4,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.bo3recomp"
     android:versionCode="1"
-    android:versionName="0.1">
+    android:versionName="0.2">
 
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -18,18 +18,34 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
-    <application android:label="BO3 Recomp" android:debuggable="true"
+    <application android:label="Black Ops III" android:debuggable="true"
         android:icon="@mipmap/ic_zm"
         android:allowBackup="false"
+        android:appCategory="game"
         android:theme="@style/AppTheme"
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true">
 
         <meta-data android:name="SDL_ENV.SDL_ANDROID_TRAP_BACK_BUTTON" android:value="0"/>
 
+        <!-- the app's only icon: launcher (play, account, server, settings, installation) -->
+        <activity android:name="com.bo3recomp.LauncherActivity"
+            android:label="Black Ops III"
+            android:icon="@mipmap/ic_mp"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts_mp" />
+        </activity>
+
         <!-- first run: the player picks disc image, Title Update and Compatibility Packs 1 and 2 (no storage permission) -->
         <activity android:name="com.bo3recomp.InstallerActivity"
-            android:label="BO3 Recomp - instalación"
+            android:label="Black Ops III - instalación"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="false" />
@@ -46,7 +62,7 @@
         <service android:name="com.bo3recomp.LogUploadService" android:exported="false" />
 
         <activity android:name="com.bo3recomp.ZombiesActivity"
-            android:label="BO3 Zombies"
+            android:label="Black Ops III - Zombis"
             android:icon="@mipmap/ic_zm"
             android:process=":zm"
             android:taskAffinity="com.bo3recomp.zm"
@@ -55,15 +71,10 @@
             android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
             android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts_zm" />
         </activity>
 
         <activity android:name="com.bo3recomp.MultiplayerActivity"
-            android:label="BO3 Multijugador"
+            android:label="Black Ops III - Multijugador"
             android:icon="@mipmap/ic_mp"
             android:process=":mp"
             android:taskAffinity="com.bo3recomp.mp"
@@ -72,11 +83,6 @@
             android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
             android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts_mp" />
         </activity>
     </application>
 </manifest>

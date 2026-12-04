@@ -4,6 +4,7 @@
 #include "stubs.h"
 #include "vfs.h"
 #include "write_watch.h"
+#include "gpu/renderer.h"
 
 #include <algorithm>
 #include <dirent.h>
@@ -11,6 +12,18 @@
 #include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef _WIN32
+#define ST_MTIM(st) (timespec{ (st).st_mtime, 0 })
+#define ST_ATIM(st) (timespec{ (st).st_atime, 0 })
+#define fsync(fd) _commit(fd)
+#elif defined(__APPLE__)
+#define ST_MTIM(st) ((st).st_mtimespec)
+#define ST_ATIM(st) ((st).st_atimespec)
+#else
+#define ST_MTIM(st) ((st).st_mtim)
+#define ST_ATIM(st) ((st).st_atim)
+#endif
 
 namespace fs = std::filesystem;
 
@@ -84,15 +97,34 @@ uint32_t Attributes(const struct stat& st, bool writable)
 // FILE_NETWORK_OPEN_INFORMATION (0x38)
 void WriteNetworkOpenInfo(uint32_t p, const struct stat& st, bool writable)
 {
-    uint64_t t = ToFiletime(st.st_mtim);
+    uint64_t t = ToFiletime(ST_MTIM(st));
     GuestWrite64(p + 0x00, t);
-    GuestWrite64(p + 0x08, ToFiletime(st.st_atim));
+    GuestWrite64(p + 0x08, ToFiletime(ST_ATIM(st)));
     GuestWrite64(p + 0x10, t);
     GuestWrite64(p + 0x18, t);
     GuestWrite64(p + 0x20, S_ISDIR(st.st_mode) ? 0 : (uint64_t(st.st_size) + 0xFFF) & ~0xFFFull);
     GuestWrite64(p + 0x28, S_ISDIR(st.st_mode) ? 0 : uint64_t(st.st_size));
     GuestWrite32(p + 0x30, Attributes(st, writable));
     GuestWrite32(p + 0x34, 0);
+}
+
+// The zone files of a map are opened by the stream thread ("dlc3:\\zm_zod.ff"): the map name goes to the renderer (per-map pipeline lists,
+// shader preload). The frontend zone means the menus.
+void MapZoneOpened(const std::string& path)
+{
+    size_t cut = path.find_last_of("\\:/");
+    std::string n = cut == std::string::npos ? path : path.substr(cut + 1);
+    if (n.size() < 6 || n.compare(n.size() - 3, 3, ".ff") != 0) return;
+    n.resize(n.size() - 3);
+    if (n.compare(0, 3, "zm_") != 0 && n.compare(0, 3, "mp_") != 0) return;
+    if (n.compare(0, 3, "en_") == 0) return;
+    const std::string rest = n.substr(3);
+    if (rest == "frontend") { RendererMapZone(""); return; }
+    static const char* core[] = { "common", "gfx", "ui", "patch", "patch2", "fx", "snd", "ai", "cp", "common_patch", "gfx_patch" };
+    for (const char* c : core) if (rest == c) return;
+    if (rest.size() > 6 && rest.compare(rest.size() - 6, 6, "_patch") == 0) return;
+    if (rest.size() > 7 && rest.compare(rest.size() - 7, 7, "_patch2") == 0) return;
+    RendererMapZone(n);
 }
 
 uint32_t OpenCommon(PPCContext& ctx, uint32_t handlePtr, uint32_t access, uint32_t attrs, uint32_t iosb,
@@ -131,7 +163,9 @@ uint32_t OpenCommon(PPCContext& ctx, uint32_t handlePtr, uint32_t access, uint32
     auto f = std::make_shared<KFile>();
     f->guestPath = path;
     f->hostPath = vp->host;
+    if (static const bool logOpens = getenv("BO3_LOG_OPENS") != nullptr; logOpens) Log("open: \"%s\"", path.c_str());
     bool dir = existed ? vp->isDir : (options & FILE_DIRECTORY_FILE) != 0;
+    if (!dir && existed) MapZoneOpened(path);
     if (dir && (options & FILE_NON_DIRECTORY_FILE)) { SetIoStatus(iosb, 0xC00000BA, 0); return 0xC00000BA; }   // STATUS_FILE_IS_A_DIRECTORY
     if (!dir && existed && (options & FILE_DIRECTORY_FILE)) { SetIoStatus(iosb, 0xC0000103, 0); return 0xC0000103; } // STATUS_NOT_A_DIRECTORY
 
@@ -275,10 +309,10 @@ GUEST_IMPORT(NtQueryInformationFile)
     switch (cls)
     {
     case 4:   // FileBasicInformation
-        GuestWrite64(p + 0x00, ToFiletime(st.st_mtim));
-        GuestWrite64(p + 0x08, ToFiletime(st.st_atim));
-        GuestWrite64(p + 0x10, ToFiletime(st.st_mtim));
-        GuestWrite64(p + 0x18, ToFiletime(st.st_mtim));
+        GuestWrite64(p + 0x00, ToFiletime(ST_MTIM(st)));
+        GuestWrite64(p + 0x08, ToFiletime(ST_ATIM(st)));
+        GuestWrite64(p + 0x10, ToFiletime(ST_MTIM(st)));
+        GuestWrite64(p + 0x18, ToFiletime(ST_MTIM(st)));
         GuestWrite32(p + 0x20, Attributes(st, writable));
         len = 0x28;
         break;
@@ -414,10 +448,10 @@ GUEST_IMPORT(NtQueryDirectoryFile)
         if (ARG(9) < need) RETURN(0x80000005);   // STATUS_BUFFER_OVERFLOW
         GuestWrite32(p + 0x00, 0);               // next entry offset
         GuestWrite32(p + 0x04, uint32_t(f->dirIndex));
-        GuestWrite64(p + 0x08, ToFiletime(st.st_mtim));
-        GuestWrite64(p + 0x10, ToFiletime(st.st_atim));
-        GuestWrite64(p + 0x18, ToFiletime(st.st_mtim));
-        GuestWrite64(p + 0x20, ToFiletime(st.st_mtim));
+        GuestWrite64(p + 0x08, ToFiletime(ST_MTIM(st)));
+        GuestWrite64(p + 0x10, ToFiletime(ST_ATIM(st)));
+        GuestWrite64(p + 0x18, ToFiletime(ST_MTIM(st)));
+        GuestWrite64(p + 0x20, ToFiletime(ST_MTIM(st)));
         GuestWrite64(p + 0x28, S_ISDIR(st.st_mode) ? 0 : uint64_t(st.st_size));
         GuestWrite64(p + 0x30, S_ISDIR(st.st_mode) ? 0 : (uint64_t(st.st_size) + 0xFFF) & ~0xFFFull);
         GuestWrite32(p + 0x38, Attributes(st, false));

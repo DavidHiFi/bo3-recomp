@@ -14,6 +14,21 @@ public class GameStart {
             return new Intent(a, InstallerActivity.class).putExtra("mode", mode)
                     .putExtra("debug_paths", a.getIntent().getStringExtra("debug_paths"))
                     .putExtra("debug_convert", a.getIntent().getBooleanExtra("debug_convert", false));
+        // a new install / update starts again from the normal setup: the recovery ladder and the state are those of the version before
+        try {
+            long upd = a.getPackageManager().getPackageInfo(a.getPackageName(), 0).lastUpdateTime;
+            java.io.File seen = new java.io.File(GpuSettings.dir(a), "seen_update");
+            String was = "";
+            try { was = new String(java.nio.file.Files.readAllBytes(seen.toPath()), java.nio.charset.StandardCharsets.UTF_8).trim(); } catch (Exception ignored) { }
+            if (!was.equals(String.valueOf(upd))) {
+                java.nio.file.Files.write(seen.toPath(), String.valueOf(upd).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                if (GpuSettings.ladder(a) > 0 || GpuSettings.state(a).startsWith("starting")) {
+                    android.util.Log.i("BO3", "new version: recovery ladder and gpu state reset");
+                    GpuSettings.setLadder(a, 0);
+                    GpuSettings.setState(a, "ok reset");
+                }
+            }
+        } catch (Exception ignored) { }
         String st = GpuSettings.state(a);
         // error reports: asked once (with the driver choice when the last run failed)
         if (LogUpload.consent(a) == null) {
@@ -24,6 +39,15 @@ public class GameStart {
         boolean sent = LogUpload.sendPending(a, mode);
         if (sent && (st.startsWith("starting") || st.startsWith("pending")))
             GpuSettings.setState(a, "reported" + st.substring(st.indexOf(' ') < 0 ? st.length() : st.indexOf(' ')));
+        // the automatic driver choice: try the next safer setup before asking anything (GpuSettings.ladder)
+        if (st.startsWith("starting") && GpuSettings.AUTO.equals(GpuSettings.choice(a)) && GpuSettings.ladder(a) < GpuSettings.LADDER_MAX) {
+            int next = GpuSettings.ladder(a) + 1;
+            android.util.Log.i("BO3", "the last start showed no picture - recovery level " + next);
+            GpuSettings.setLadder(a, next);
+            GpuSettings.setState(a, "retry " + next);
+            LogExport.start(a, mode);
+            return null;
+        }
         if (st.startsWith("starting"))
             return new Intent(a, DriverActivity.class).putExtra("mode", mode).putExtra("failed", st)
                     .putExtra("reported", sent);

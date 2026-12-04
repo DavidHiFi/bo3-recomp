@@ -88,8 +88,16 @@ void VfsInit(const std::string& gameDir, const std::string& updateDir)
     const char* xdg = getenv("XDG_DATA_HOME");
     const char* home = getenv("HOME");
     s_userDir = xdg ? std::string(xdg) + "/bo3recomp" : std::string(home ? home : ".") + "/.local/share/bo3recomp";
-    fs::create_directories(s_userDir + "/cache");
-    fs::create_directories(s_userDir + "/hdd");
+#ifdef __APPLE__
+    s_userDir = "./.local/share/bo3recomp";   // (iOS: the working directory is the app's Documents folder)
+#endif
+    {
+        std::error_code ec;
+        fs::create_directories(s_userDir + "/cache", ec);
+        if (ec) LogWarn("vfs: cannot create %s/cache: %s", s_userDir.c_str(), ec.message().c_str());
+        fs::create_directories(s_userDir + "/hdd", ec);
+        if (ec) LogWarn("vfs: cannot create %s/hdd: %s", s_userDir.c_str(), ec.message().c_str());
+    }
 
     std::string game = fs::absolute(gameDir).string();
     std::string update = fs::absolute(updateDir).string();

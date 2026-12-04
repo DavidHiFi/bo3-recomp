@@ -3,8 +3,13 @@
 #include "write_watch.h"
 #include "arch.h"
 
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <cerrno>
 #include <cstring>
 
@@ -15,6 +20,16 @@ GuestHeap g_physicalHeap("physical", 0xA0000000, 0xC0000000, 0x1000);
 
 void MemoryInit(int physFd)
 {
+#ifdef _WIN32
+    // (Windows: hostmem_win.cpp - a pagefile section mapped at the three physical views, the rest
+    // reserved and committed on first touch)
+    g_base = HostWinMemoryInit();
+    if (!g_base) Fatal("cannot reserve the 4 GiB guest address space / map the physical memory views");
+    WatchInit();
+    Log("memory: guest base = %p, physical memory aliased at 0xA0000000/0xC0000000/0xE0000000", g_base);
+    (void)physFd;
+    return;
+#else
     // 4 GiB, lazily committed by the host kernel. MAP_NORESERVE so untouched pages cost nothing.
     void* p = mmap(nullptr, 0x100000000ull, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -40,6 +55,46 @@ void MemoryInit(int physFd)
         Log("memory: guest base = %p", g_base);
         return;
     }
+#ifdef __APPLE__
+    // Apple (iOS / macOS): no memfd and the sandbox may refuse shm_open. One 512 MiB anonymous region
+    // is wrapped in a Mach memory entry and that entry is mapped (vm_map) at the three guest windows,
+    // so writes through one view show in the others. (Untested on a device: docs/ios-port.md.)
+    (void)physFd;
+    {
+        const vm_size_t kPhys = 0x20000000;
+        vm_address_t src = 0;
+        if (vm_allocate(mach_task_self(), &src, kPhys, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+            Fatal("cannot allocate the guest physical memory (512 MiB)");
+        memory_object_size_t len = kPhys;
+        mach_port_t entry = MACH_PORT_NULL;
+        if (mach_make_memory_entry_64(mach_task_self(), &len, src, VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &entry, MACH_PORT_NULL) != KERN_SUCCESS
+            || len != kPhys)
+            Fatal("cannot create the guest physical memory entry");
+        auto machView = [&](uint32_t guest, vm_size_t size, vm_offset_t offset) {
+            vm_address_t at = reinterpret_cast<vm_address_t>(g_base + guest);
+            kern_return_t kr = vm_map(mach_task_self(), &at, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, entry, offset, FALSE,
+                                           VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+            if (kr != KERN_SUCCESS) Fatal("cannot map the physical memory view at 0x%08X: mach error %d", guest, int(kr));
+        };
+        machView(0xA0000000, kPhys, 0);
+        machView(0xC0000000, kPhys, 0);
+        machView(0xE0000000, kPhys - 0x1000, 0x1000);
+        // (the source region stays mapped: it only costs address space until touched)
+    }
+    {
+        // self-test of the aliases (16 KiB pages: the 0xE0000000 view starts 0x1000 into the object)
+        volatile uint8_t* a = g_base + 0xA0001000u;
+        volatile uint8_t* c = g_base + 0xC0001000u;
+        volatile uint8_t* e = g_base + 0xE0000000u;
+        a[0] = 0x5A; a[1] = 0xA5;
+        Log("memory: alias self-test 0xC0000000 view %s, 0xE0000000 view %s (page size %d)", c[0] == 0x5A && c[1] == 0xA5 ? "ok" : "WRONG",
+            e[0] == 0x5A && e[1] == 0xA5 ? "ok" : "WRONG", int(sysconf(_SC_PAGESIZE)));
+        a[0] = 0; a[1] = 0;
+    }
+    WatchInit();
+    Log("memory: guest base = %p, physical memory aliased at 0xA0000000/0xC0000000/0xE0000000 (Mach memory entry)", g_base);
+    return;
+#endif
     int fd = physFd;
     if (fd < 0)
     {
@@ -58,6 +113,7 @@ void MemoryInit(int physFd)
     WatchInit();
     Log("memory: guest base = %p, physical memory aliased at 0xA0000000/0xC0000000/0xE0000000 (%s)", g_base,
         physFd >= 0 ? "GPU dma-buf" : "memfd");
+#endif
 }
 
 GuestHeap::GuestHeap(const char* name, uint32_t begin, uint32_t end, uint32_t page)

@@ -30,9 +30,14 @@ extern "C" {
 }
 
 #include <semaphore.h>
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/mman.h>
 #include <ucontext.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -532,6 +537,18 @@ void Worker()
 
 // ------------------------------------------------------------------ store decoding
 #if defined(__aarch64__)
+// (the interrupted thread's registers: Linux / Android keep them in uc_mcontext.regs / .sp, Apple in a pointer's __ss)
+#ifdef __APPLE__
+static uint64_t& McSp(ucontext_t* uc) { return uc->uc_mcontext->__ss.__sp; }
+static uint64_t& McReg(ucontext_t* uc, uint32_t r)
+{
+    auto& ss = uc->uc_mcontext->__ss;
+    return r < 29 ? ss.__x[r] : r == 29 ? ss.__fp : ss.__lr;
+}
+#else
+static auto& McSp(ucontext_t* uc) { return uc->uc_mcontext.sp; }
+static auto& McReg(ucontext_t* uc, uint32_t r) { return uc->uc_mcontext.regs[r]; }
+#endif
 // ARM64: STR/STUR of a W/X register (unsigned offset, unscaled, pre/post-indexed, register
 // offset). value = the low 32 bits stored; pre/post-indexed forms write the base back.
 bool DecodeStore(uint32_t inst, ucontext_t* uc, uint32_t& value)
@@ -540,8 +557,8 @@ bool DecodeStore(uint32_t inst, ucontext_t* uc, uint32_t& value)
     uint32_t size = inst >> 30, rt = inst & 31, rn = (inst >> 5) & 31;
     if (size != 2) return false;   // 32-bit register writes only
     uint32_t cls = (inst >> 24) & 3;
-    auto reg = [&](uint32_t r) -> decltype(uc->uc_mcontext.sp)& { return r == 31 ? uc->uc_mcontext.sp : uc->uc_mcontext.regs[r]; };
-    value = rt == 31 ? 0 : uint32_t(uc->uc_mcontext.regs[rt]);   // (Rt 31 is the zero register)
+    auto reg = [&](uint32_t r) -> decltype(McSp(uc)) { return r == 31 ? McSp(uc) : McReg(uc, r); };
+    value = rt == 31 ? 0 : uint32_t(McReg(uc, rt));   // (Rt 31 is the zero register)
     if (cls == 1) return true;                                    // unsigned offset
     if (cls != 0) return false;
     if ((inst >> 21) & 1) return ((inst >> 10) & 3) == 2;         // register offset
@@ -559,10 +576,15 @@ bool DecodeStore(uint32_t inst, ucontext_t* uc, uint32_t& value)
 // Value stored by the faulting instruction (a 32-bit store to the register page) and its
 // length. Handles mov r/m32,r32 (89), mov r/m32,imm32 (C7 /0) and movbe m32,r32 (0F 38 F1)
 // with REX prefixes and any ModRM/SIB/displacement form.
+#ifdef _WIN32
+bool DecodeStore(const uint8_t* ip, void* uc, uint32_t& value, int& length)
+{
+#else
 bool DecodeStore(const uint8_t* ip, const ucontext_t* uc, uint32_t& value, int& length)
 {
     static const int kRegs[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
                                    REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
+#endif
     const uint8_t* p = ip;
     uint8_t rex = 0;
     if ((*p & 0xF0) == 0x40) rex = *p++;
@@ -589,7 +611,11 @@ bool DecodeStore(const uint8_t* ip, const ucontext_t* uc, uint32_t& value, int& 
     }
     else
     {
+#ifdef _WIN32
+        value = uint32_t(HostGpr(uc, reg));
+#else
         value = uint32_t(uc->uc_mcontext.gregs[kRegs[reg]]);
+#endif
         if (kind == 2) value = __builtin_bswap32(value);
     }
     length = int(p - ip);
@@ -613,11 +639,38 @@ void XmaInit()
     s_arrayPhys = g_physicalHeap.Alloc((kContextCount * kContextSize + 0xFFFF) & ~0xFFFFu, 0x10000) & 0x1FFFFFFF;
 
     // register page: guest view read-only, host alias writable
+#ifdef _WIN32
+    {
+        uint8_t* rw = nullptr;
+        if (!HostWinXmaRegs(g_base, kRegPage, &rw)) Fatal("xma: register page map failed");
+        s_regsRW = rw + (kRegPage & 0xFFFF);   // (the views are 64 KiB: the register page is inside)
+    }
+#elif defined(__APPLE__)
+    {
+        // Apple: 16 KiB pages, no memfd. One Mach memory entry mapped twice: read-only at the guest's 16 KiB-aligned
+        // block that holds the register page, and writable anywhere for the decoder.
+        const vm_size_t kBlock = 0x4000;
+        vm_address_t src = 0;
+        if (vm_allocate(mach_task_self(), &src, kBlock, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) Fatal("xma: register block alloc failed");
+        memory_object_size_t len = kBlock;
+        mach_port_t entry = MACH_PORT_NULL;
+        if (mach_make_memory_entry_64(mach_task_self(), &len, src, VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &entry, MACH_PORT_NULL) != KERN_SUCCESS)
+            Fatal("xma: register block entry failed");
+        vm_address_t guestAt = reinterpret_cast<vm_address_t>(g_base + (kRegPage & ~0x3FFFu));
+        if (vm_map(mach_task_self(), &guestAt, kBlock, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, entry, 0, FALSE, VM_PROT_READ, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) != KERN_SUCCESS)
+            Fatal("xma: register page map failed");
+        vm_address_t rw = 0;
+        if (vm_map(mach_task_self(), &rw, kBlock, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) != KERN_SUCCESS)
+            Fatal("xma: register page alias failed");
+        s_regsRW = reinterpret_cast<uint8_t*>(rw) + (kRegPage & 0x3FFF);
+    }
+#else
     int fd = HostMemfd("bo3-xma-regs");
     if (fd < 0 || ftruncate(fd, 0x1000) != 0) Fatal("xma: memfd failed");
     if (mmap(g_base + kRegPage, 0x1000, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) Fatal("xma: register page map failed");
     s_regsRW = static_cast<uint8_t*>(mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
     close(fd);
+#endif
     // the game reads it with lwbrx: store the value in host (little-endian) order
     SetReg(RegContextArrayAddress, s_arrayPhys);
     std::thread(Worker).detach();
@@ -629,8 +682,20 @@ void XmaInit()
 bool XmaHandleFault(void* addr, void* ucontext)
 {
     uintptr_t a = uintptr_t(addr);
+#ifdef __APPLE__
+    // 16 KiB pages: the read-only block is larger than the register page. A store elsewhere in it is just stored.
+    const uintptr_t blockLo = uintptr_t(g_base + (kRegPage & ~0x3FFFu)), regLo = uintptr_t(g_base + kRegPage);
+    const bool inBlock = s_regsRW && a >= blockLo && a < blockLo + 0x4000;
+    const bool inPage = inBlock && a >= regLo && a < regLo + 0x1000;
+    if (!inBlock) return false;
+#else
     if (!s_regsRW || a < uintptr_t(g_base + kRegPage) || a >= uintptr_t(g_base + kRegPage + 0x1000)) return false;
+#endif
+#ifdef _WIN32
+    void* uc = ucontext;
+#else
     auto* uc = static_cast<ucontext_t*>(ucontext);
+#endif
     uint32_t value;
 #if defined(__aarch64__)
     uint32_t inst;
@@ -641,6 +706,14 @@ bool XmaHandleFault(void* addr, void* ucontext)
     const uint8_t* ip = reinterpret_cast<const uint8_t*>(HostPc(uc));
     int length;
     if (!DecodeStore(ip, uc, value, length)) return false;
+#endif
+#ifdef __APPLE__
+    if (!inPage)
+    {
+        memcpy(s_regsRW - (kRegPage & 0x3FFF) + (a - blockLo), &value, 4);
+        HostPc(uc) += length;
+        return true;
+    }
 #endif
     uint32_t reg = uint32_t(a - uintptr_t(g_base) - kRegBase) / 4;
     WriteRegister(reg, value);

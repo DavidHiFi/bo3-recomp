@@ -119,6 +119,7 @@ void ObjectAddNamed(const std::string& name, std::shared_ptr<KObject> obj);
 // Returns STATUS_WAIT_0 + index, STATUS_TIMEOUT, STATUS_ABANDONED_WAIT_0 + index.
 uint32_t WaitForObjects(const std::vector<std::shared_ptr<KObject>>& objs, bool waitAll,
                         std::optional<uint64_t> timeoutNs, bool alertable);
+uint32_t WaitForOne(const std::shared_ptr<KObject>& o, std::optional<uint64_t> timeoutNs, bool alertable);   // (the one-object case, cheaper)
 
 // Converts a guest LARGE_INTEGER* timeout (100ns units; negative = relative, positive = absolute
 // FILETIME) to a relative host timeout. guestPtr == 0 -> infinite.

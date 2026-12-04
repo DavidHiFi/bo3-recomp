@@ -10,6 +10,20 @@
 #include <string>
 #include <vector>
 
+// Cinematic_Play(const char* name, ...): the boot logo movie ("Global_Logo") is skipped with the skip_intro option
+PPC_FUNC_IMPL(__imp__sub_822BCB30);
+PPC_FUNC(sub_822BCB30)
+{
+    std::string name = ctx.r3.u32 ? GuestString(ctx.r3.u32) : "";
+    Log("cinematic: play \"%s\" (flags 0x%X)", name.c_str(), ctx.r4.u32);
+    if (VideoOptionsSkipIntro() && name.find("Global_Logo") != std::string::npos)
+    {
+        Log("cinematic: skipping intro movie");
+        return;
+    }
+    __imp__sub_822BCB30(ctx, base);
+}
+
 PPC_FUNC_IMPL(__imp__sub_8263FF40);
 
 // Engine assert / fatal error: (const char* file, int line, int level, const char* fmt, ...)

@@ -4,6 +4,7 @@
 #include "thread.h"
 
 #include <atomic>
+#include <shared_mutex>
 #include <unordered_map>
 
 std::mutex g_dispatchLock;
@@ -24,7 +25,7 @@ void DispatchNotifyObject(KObject* o)
     for (KWaiter* w : o->waiters) w->cv.notify_one();
 }
 
-static std::mutex s_handleLock;
+static std::shared_mutex s_handleLock;   // (lookups - every wait - take it shared)
 static std::unordered_map<uint32_t, std::shared_ptr<KObject>> s_handles;
 static uint32_t s_nextHandle = 0xF8000004;
 static std::unordered_map<uint32_t, std::shared_ptr<KObject>> s_guestObjects;
@@ -63,7 +64,7 @@ uint32_t HandleCreate(std::shared_ptr<KObject> obj)
 std::shared_ptr<KObject> HandleGet(uint32_t handle)
 {
     if (handle == CURRENT_THREAD_HANDLE) return CurrentThreadObject();
-    std::lock_guard lock(s_handleLock);
+    std::shared_lock lock(s_handleLock);
     auto it = s_handles.find(handle);
     return it == s_handles.end() ? nullptr : it->second;
 }
@@ -108,7 +109,7 @@ std::shared_ptr<KObject> ObjectFromGuest(uint32_t p)
         return std::make_shared<KEvent>(true, true);
     }
     {
-        std::lock_guard lock(s_handleLock);
+        std::shared_lock lock(s_handleLock);
         auto it = s_guestObjects.find(p);
         if (it != s_guestObjects.end()) return it->second;
     }
@@ -137,7 +138,7 @@ std::shared_ptr<KObject> ObjectFromGuest(uint32_t p)
 
 std::shared_ptr<KObject> ObjectFindNamed(const std::string& name)
 {
-    std::lock_guard lock(s_handleLock);
+    std::shared_lock lock(s_handleLock);
     auto it = s_named.find(name);
     return it == s_named.end() ? nullptr : it->second.lock();
 }
@@ -163,8 +164,17 @@ uint32_t WaitForObjects(const std::vector<std::shared_ptr<KObject>>& objs, bool 
                         std::optional<uint64_t> timeoutNs, bool alertable)
 {
     GuestThread* self = CurrentThread();
-    auto deadline = timeoutNs ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(*timeoutNs)
-                              : std::chrono::steady_clock::time_point::max();
+    // A poll (zero timeout) that finds nothing signalled: answer without the dispatcher lock, a waiter or a clock read
+    // (the game's job workers poll like this thousands of times a second: on a 2-core PC that was most of their CPU).
+    // The look is lock-free - at worst a signal that lands this instant is seen by the next poll, as it could have been.
+    if (timeoutNs && *timeoutNs == 0)
+    {
+        bool any = false;
+        for (auto& o : objs) any |= o->IsSignaled(self);
+        if (!any) return STATUS_TIMEOUT;
+    }
+    auto deadline = timeoutNs && *timeoutNs ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(*timeoutNs)
+                                          : std::chrono::steady_clock::time_point::max();
     std::unique_lock lock(g_dispatchLock);
     KWaiter w;
     bool registered = false;
@@ -228,4 +238,11 @@ uint32_t WaitForObjects(const std::vector<std::shared_ptr<KObject>>& objs, bool 
             if (!any || waitAll) return STATUS_TIMEOUT;
         }
     }
+}
+
+// One object: the poll fast path without building a vector (a heap allocation and shared_ptr copies per call).
+uint32_t WaitForOne(const std::shared_ptr<KObject>& o, std::optional<uint64_t> timeoutNs, bool alertable)
+{
+    if (timeoutNs && *timeoutNs == 0 && !o->IsSignaled(CurrentThread())) return STATUS_TIMEOUT;
+    return WaitForObjects({ o }, false, timeoutNs, alertable);
 }

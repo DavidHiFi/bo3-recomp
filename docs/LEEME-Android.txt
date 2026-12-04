@@ -1,8 +1,8 @@
 BO3 Recomp para Android
 =======================
 
-Una sola app con dos íconos: "BO3 Multijugador" y "BO3 Zombies" (comparten los datos
-del juego, así se instala una sola vez).
+Una sola app, "Black Ops III": en el launcher se elige Multijugador o Zombies (comparten
+los datos del juego, así se instala una sola vez). La 0.2 es la última versión del proyecto.
 
 REQUISITOS
 - Android 10 o más nuevo, 64 bits, con Vulkan.

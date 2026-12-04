@@ -10,6 +10,7 @@ struct TranslatedShader
     std::string glsl;
     std::vector<uint32_t> spirv;
     std::vector<uint32_t> spirvRect, spirvQuad;   // VS without geometry shaders: rect / quad list variants
+    std::vector<uint32_t> spirvMx;                // VS with memexport on a GPU without vertex-stage storage writes: the same shader as a compute shader (one invocation per vertex)
     std::string error;           // non-empty on failure
     uint32_t texturesUsed = 0;   // bitmask of texture fetch constants sampled
     uint8_t textureDim[32] = {}; // xenos::FetchOpDimension per used fetch constant
@@ -27,6 +28,8 @@ struct TranslatedShader
     // vertex fetches per vertex fetch constant (0..95): bit0 used, bit1 indexed by something else than the
     // vertex index r0.x (bone matrices...); stride and the dword range read within a vertex (copy mode uploads)
     uint8_t vfFlags[96] = {};
+    uint8_t vfUsed[96] = {};     // the fetch constants with bit0 set, compact (vfUsedCount of them): per-draw loops skip the rest
+    uint8_t vfUsedCount = 0;
     uint16_t vfStride[96] = {}, vfMinOff[96] = {}, vfMaxEnd[96] = {};
 };
 
@@ -58,6 +61,9 @@ void ShaderTranslatorSetPrimEmu(bool on);
 bool ShaderTranslatorPrimEmu();
 // the device's Vulkan minor version (SPIR-V target) and inf/nan preservation support: part of the cache identity
 void ShaderTranslatorSetDevice(int vulkanMinor, bool floatControls);
-void ShaderTranslatorSetTexSlots(uint32_t n);
+void ShaderTranslatorSetFinitePosition(bool on);
+void ShaderTranslatorSetMemTexels(bool on);   // reads of the guest memory through a texel buffer (binding 3 of set 0) in the shaders that do not export to memory   // vertex positions with a NaN are sent outside the clip volume (Mali's compiler cannot select a constant NaN position)
+void ShaderTranslatorSetTexSlots(uint32_t n2d, uint32_t n3d, uint32_t ncube);
+void ShaderTranslatorSetConstRing(uint32_t ringVec4, bool ssbo);   // 0 = per-draw dynamic offsets; else the whole constants ring (in uvec4s) is one uniform buffer
 void ShaderTranslatorSetStores(bool vertex, bool fragment);   // storage writes allowed per stage (device features)   // texture slots per kind (g_vk.texSlots)
 void ShaderCompilerSetVulkanVersion(int minor);

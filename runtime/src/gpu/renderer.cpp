@@ -8,16 +8,25 @@
 //   * a swap presents the resolved texture at the front-buffer address.
 // Shaders are translated from Xenos microcode (shader_translator.cpp); vertex and index data
 // are read in the shader directly from guest memory (imported as a storage buffer).
+#include "oncecall.h"
 #include "renderer.h"
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "../profiler.h"
 #include "shader_translator.h"
 #include "texture_cache.h"
 #include "overlay.h"
+#include "fsr.h"
 #include "../platform.h"
 #include "vk.h"
 #include "../log.h"
 #include "../memory.h"
 #include "../write_watch.h"
+#include "../thread.h"
+#include "../assets.h"
+#include "../http.h"
+#include <set>
 #include <unistd.h>
 
 #include "xenia/gpu/registers.h"
@@ -35,13 +44,29 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+std::string ConfigValue(const char* key);   // xam.cpp: bo3recomp.ini
+int GpuFrameLimit();
+void GpuSetFrameLimit(int hz);   // gpu.cpp
 
 using namespace xe::gpu;
 
 bool CompileGlslStage(int stage, const std::string& glsl, std::vector<uint32_t>& spirv, std::string& error);
 
 
+void PerfHintFrame(double workMs, int fpsLimit);
+int GpuFrameLimit();
+static uint64_t g_vertTotal = 0;   // cumulative stats for the dvar fuzzing diagnostics
+static std::atomic<float> g_gpuFrameEma{ 0 };   // moving average of the GPU's busy time per frame (ms)
+static double g_gpuMsTotal = 0;
 namespace
 {
 constexpr uint32_t kFrames = 2;
@@ -88,6 +113,12 @@ struct ShaderEntry
     TranslatedShader t;
     VkShaderModule module = VK_NULL_HANDLE;
     VkShaderModule rectModule = VK_NULL_HANDLE, quadModule = VK_NULL_HANDLE;   // VS without geometry shaders
+    VkShaderModule mxModule = VK_NULL_HANDLE;   // memexport as a compute shader (no vertex-stage storage writes)
+    VkPipeline mxPipe = VK_NULL_HANDLE;         // (created on first use, render thread)
+    // the same pipeline built ahead by a pipeline thread (MxPipelineKick): 0 not asked, 1 building, 2 ready, 3 failed
+    std::atomic<int> mxBg{ 0 };
+    std::atomic<VkPipeline> mxPipeBg{ VK_NULL_HANDLE };
+    std::atomic<uint64_t> mxWant{ 0 };
     std::atomic<int> state{ 0 };   // 0 compiling (background), 1 ready, 2 failed
     bool ok() const { return state.load(std::memory_order_acquire) == 1; }
 };
@@ -149,7 +180,7 @@ struct R
     uint64_t barriers = 0;
     uint64_t submits = 0, fenceBatches = 0, interruptWaits = 0;
     uint32_t drawsSinceSubmit = 0;
-    struct PipeEntry { std::atomic<VkPipeline> p{ VK_NULL_HANDLE }; std::atomic<int> state{ 0 }; };   // 0 compiling, 1 ready, 2 failed
+    struct PipeEntry { std::atomic<VkPipeline> p{ VK_NULL_HANDLE }; std::atomic<int> state{ 0 }; std::atomic<uint64_t> want{ 0 }; uint32_t mapId = 0; };   // want: last frame a draw needed it; mapId: the map list it was recorded in   // 0 compiling, 1 ready, 2 failed
     // keyed by the PipelineDesc bytes, looked up without building a string (transparent hash)
     struct BytesHash { using is_transparent = void; size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); } };
     std::unordered_map<std::string, std::unique_ptr<PipeEntry>, BytesHash, std::equal_to<>> pipelines;
@@ -178,6 +209,48 @@ R r;
 
 Frame& Cur() { return r.frames[r.frameIndex]; }
 static int g_idxBound = -1;   // index type bound in the current command buffer (-1: none)
+static VkBuffer g_idxBoundBuf = VK_NULL_HANDLE;   // ... and the buffer it came from
+
+// Persistent host-endian index buffers. The conversion of a draw's guest indices (big-endian, 16 / 32 bit) used to
+// run for every draw of every frame: a memory-bound copy of megabytes per frame on the command-processor thread.
+// Static geometry - nearly all of a scene - does not change, so each conversion is kept in one of two slabs, found
+// again by (address, count, size, endian) and reused while the guest memory it came from was not written (the write
+// watch: WatchCheckAndArm, one stamp per entry). Converted data is never rewritten in place (the GPU may still read
+// it for frames in flight): a changed buffer is converted again into a fresh spot. A full slab is retired for the
+// other one, which must have been idle for a few frames - otherwise that draw takes the per-frame ring as before.
+struct IdxEntry { uint64_t key = 0; uint32_t offset = 0, stamp = 0; };   // key 0 = empty slot
+// (a flat open-addressing table: a std::unordered_map's node lookups cost 8% of the thread in a profile)
+struct IdxSlab
+{
+    static constexpr uint32_t kTable = 1u << 15;   // entries; filled to half at most
+    VkBufferObj buf;
+    uint32_t head = 0, used = 0;
+    uint64_t lastUse = 0;   // swap count of its last draw
+    std::vector<IdxEntry> table = std::vector<IdxEntry>(kTable);
+    static uint32_t Slot(uint64_t key) { return uint32_t((key * 0x9E3779B97F4A7C15ull) >> 49); }   // (top 15 bits)
+    IdxEntry* Find(uint64_t key)
+    {
+        for (uint32_t i = Slot(key);; i = (i + 1) & (kTable - 1))
+        {
+            if (table[i].key == key) return &table[i];
+            if (!table[i].key) return nullptr;
+        }
+    }
+    bool Full() const { return used >= kTable / 2; }
+    IdxEntry* Insert(uint64_t key)   // (the key is not in the table; not Full())
+    {
+        uint32_t i = Slot(key);
+        while (table[i].key) i = (i + 1) & (kTable - 1);
+        table[i].key = key;
+        used++;
+        return &table[i];
+    }
+    void Reset() { std::fill(table.begin(), table.end(), IdxEntry{}); head = used = 0; }
+};
+constexpr uint32_t kIdxSlabSize = 24u * 1024 * 1024;
+static IdxSlab s_idxSlab[2];
+static int s_idxCur = 0;
+static uint64_t s_idxHits = 0, s_idxMisses = 0, s_idxFallbacks = 0;
 void BusyMark(Frame& f, bool end)
 {
     if (!f.busyQ || f.busyN >= 512) return;
@@ -191,17 +264,27 @@ void QueueOp(std::function<void()> fn);
 void SubmitRecorded();
 static uint64_t g_frameSerial = 0;   // incremented when a frame starts recording
 void RendererForgetView(VkImageView v);
+extern "C" { uint64_t g_lastDrawVS = 0, g_lastDrawPS = 0; uint32_t g_lastDrawInfo[12] = {}; }   // (crash report: the draw in flight; C linkage: this is inside an unnamed namespace)
 extern std::vector<std::pair<VkFramebuffer, uint64_t>> s_fbGraveyard;
 // Internal resolution multiplier: EDRAM render targets and resolve images are S times the
 // guest size in both dimensions (applied between frames; see RendererSetScale).
 static float g_scale = 1.0f;                        // 1, 1.5, 2, 3
 static std::atomic<uint32_t> g_pendingScale{ 0 };   // requested scale x 60 (0 = none)
-static int R(float v) { return int(std::lround(v)); }
+static std::atomic<float> g_userScale{ 0 };        // what the player chose (0 = never set)
+// Scene share (dynamic resolution that rebuilds nothing): the 3D scene's surfaces (880 wide) keep the size they were made with and the draws
+// fill only the first share x share of them (viewport and scissor); a resolve out of one stretches that part over the rectangle the game
+// names. BO3_SCENE_SHARE=<0.5..1> fixes it (tests); BO3_SCENE_DYNAMIC=1 / ini scene_dynamic=1 lets the GPU time move it between 100% and 58%.
+static std::atomic<float> g_sceneShareGoal{ 1.0f };
+static float s_frameShare = 1.0f;   // the share of this frame (changed only between frames)
+static float SceneShare(uint32_t guestPitch) { return guestPitch == 880 ? s_frameShare : 1.0f; }
+static std::atomic<float> g_dynScale{ 0 };         // dynamic resolution: the scale it settled on (0 = none: the player's)
+static inline int R(float v) { return int(v >= 0 ? v + 0.5f : v - 0.5f); }   // (round half away from zero, like lround: it is called for every draw and lround is a library call)
 
 // Surfaces narrower than 256 samples (colour-grading LUTs, bloom chains, small effect buffers)
 // stay at 1x: no gain from resolution, and position-based math in them breaks when scaled.
 // Shadow quality (video options): 1 = high, the shadow maps at full resolution whatever the internal
 // resolution (they used to follow it: 364 px wide at 35%); 0 = low, half resolution (weak GPUs).
+// (Tried: skipping the shadow-map geometry entirely, "off": no GPU gain on an Adreno 618 - 33-36 ms against 30.)
 // BO3's shadow maps are the only 1x surfaces of these pitches: the 1024x2048 sun cascades (1040)
 // and the 512x512 spot lights (560).
 int g_shadowQuality = 1;
@@ -210,7 +293,7 @@ std::atomic<int> g_pendingShadows{ -1 };
 float SurfaceScale(uint32_t surfacePitch, uint32_t msaa)
 {
     static const bool followScale = getenv("BO3_SHADOWS_FOLLOW_SCALE") != nullptr;   // (the old behaviour)
-    if (msaa == 0 && (surfacePitch == 1040 || surfacePitch == 560) && !followScale) return g_shadowQuality ? 1.0f : 0.5f;
+    if (msaa == 0 && (surfacePitch == 1040 || surfacePitch == 560) && !followScale) return g_shadowQuality == 1 ? 1.0f : 0.5f;
     static const uint32_t minPitch = getenv("BO3_SCALE_MIN_PITCH") ? uint32_t(atoi(getenv("BO3_SCALE_MIN_PITCH"))) : 256u;   // diagnostics
     uint32_t samplePitch = surfacePitch * (msaa == 2 ? 2u : 1u);
     return samplePitch >= minPitch ? g_scale : 1.0f;
@@ -239,7 +322,17 @@ void HostGrid(uint32_t msaa, uint32_t surfacePitch, float& gx, float& gy)
     gy = my * S;
 }
 
-static int TimingMode() { static const int m = getenv("BO3_GPU_TIMING") ? atoi(getenv("BO3_GPU_TIMING")) : 0; return m; }
+// (the iPhone kept an old bo3env.txt with BO3_GPU_TIMING for weeks: serialized timestamps + thousands of log lines slowed every run - on Apple it only
+// counts with BO3_GPU_TIMING_FORCE=1 next to it)
+static bool TimingAllowed()
+{
+#ifdef __APPLE__
+    return getenv("BO3_GPU_TIMING") && getenv("BO3_GPU_TIMING_FORCE");
+#else
+    return getenv("BO3_GPU_TIMING") != nullptr;
+#endif
+}
+static int TimingMode() { static const int m = TimingAllowed() ? atoi(getenv("BO3_GPU_TIMING")) : 0; return m; }
 void TimingMarkRaw(const char* label);
 void TimingMark(const char* label)
 {
@@ -291,7 +384,7 @@ void BeginFrame()
             s_fbGraveyard.pop_back();
         }
         else i++;
-    static const bool timing = getenv("BO3_GPU_TIMING") != nullptr;
+    static const bool timing = TimingAllowed();
     if (timing)
     {
         if (!f.queries)
@@ -346,15 +439,22 @@ void BeginFrame()
     {
         uint64_t ts[512];
         if (vkGetQueryPoolResults(g_vk.device, f.busyQ, 0, f.busyN & ~1u, sizeof(ts), ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        {
+            double frameMs = 0;
             for (uint32_t i = 0; i + 1 < (f.busyN & ~1u); i += 2)
             {
                 double ms = double(ts[i + 1] - ts[i]) * g_vk.props.limits.timestampPeriod * 1e-6;
                 r.gpuBusyMs += ms;
+                g_gpuMsTotal = g_gpuMsTotal + ms;
                 r.ovGpuMs += ms;
+                frameMs += ms;
             }
+            g_gpuFrameEma.store(g_gpuFrameEma.load() * 0.9f + float(frameMs) * 0.1f, std::memory_order_relaxed);
+            PerfHintFrame(frameMs, GpuFrameLimit());   // (Android: the system raises the clocks before the frame rate drops)
+        }
     }
     VK_CHECK(vkBeginCommandBuffer(f.cmd, &bi));
-    g_idxBound = -1;
+    g_idxBound = -1; g_idxBoundBuf = VK_NULL_HANDLE;
     vkCmdResetQueryPool(f.cmd, f.busyQ, 0, 512);
     f.busyN = 0;
     BusyMark(f, false);
@@ -376,6 +476,24 @@ void PassBegin(VkCommandBuffer cmd)
     vkCmdBeginRendering(cmd, &r.pendRi);
 }
 
+// ---- deferred memexport barriers. A draw that memexports (the skinning of characters: vertex shaders storing to guest
+// memory) used to end the render pass and add a memory barrier after itself - up to 21 pass breaks a frame, each one a
+// load / store of the targets on a tiler. The barrier is only needed before something reads (or overwrites) the
+// exported range, so it is deferred: the exported ranges are remembered and the pass goes on; a draw whose vertex /
+// index / texture reads touch them, or that exports over them, ends the pass first (EndPass emits the barrier). The
+// ranges the pass has read are kept too, so a later export over data an earlier draw still reads (a scratch buffer
+// reused for the next character) also ends it. BO3_MX_EAGER=1 = the old behaviour.
+struct MxRange { uint32_t lo, hi; };
+static MxRange s_mxPend[16], s_mxReads[64];
+static int s_mxPendN = 0, s_mxReadN = 0;
+static bool s_mxPending = false, s_mxReadOverflow = false;
+static inline bool MxHit(const MxRange* a, int n, uint32_t lo, uint32_t hi)
+{
+    for (int i = 0; i < n; i++) if (lo < a[i].hi && hi > a[i].lo) return true;
+    return false;
+}
+void MemoryBarrierAll(VkCommandBuffer cmd);
+
 void EndPass(int why = 0)
 {
     if (!r.inPass) return;
@@ -389,6 +507,9 @@ void EndPass(int why = 0)
     if (g_vk.hasDynRendering) vkCmdEndRendering(Cur().cmd);
     else vkCmdEndRenderPass(Cur().cmd);
     r.inPass = false;
+    if (s_mxPending) { MemoryBarrierAll(Cur().cmd); s_mxPending = false; }   // (the deferred memexport barrier)
+    s_mxPendN = s_mxReadN = 0;
+    s_mxReadOverflow = false;
     if (TimingMode() >= 2)
     {
         char label[96];
@@ -456,37 +577,51 @@ VkShaderModule CompileGs(const char* src)
     return MakeModule(spv);
 }
 
+// The constants ring as one uniform buffer, bound once (see shader_translator.cpp CONST_RING): needs the device to accept
+// a uniform range that large (not NVIDIA: 64 KiB); BO3_NO_CONST_RING=1 keeps the per-draw dynamic offsets.
+static int g_constRing = 0;   // 0 dynamic offsets, 1 ring-wide uniform buffer, 2 ring-wide storage buffer (uniform range limits of 64 KiB: Adreno)
 void CreateLayouts()
 {
-    VkDescriptorSetLayoutBinding b0[3] = {};
-    b0[0] = { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr };
-    b0[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr };
-    b0[2] = { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr };
+    const auto& lim = g_vk.props.limits;
+    g_constRing = 0;   // measured on an Adreno 618 (Zombies replay): no gain over the dynamic offsets, so off by default
+    if (const char* e = getenv("BO3_CONST_RING")) g_constRing = std::clamp(atoi(e), 0, 2) == 1 && lim.maxUniformBufferRange < kUniformRingSize ? 0 : std::clamp(atoi(e), 0, 2);   // tests: 1 uniform buffer (needs a big uniform range), 2 storage buffer
+    ShaderTranslatorSetConstRing(g_constRing ? kUniformRingSize / 16 : 0, g_constRing == 2);
+    Log("renderer: constants %s (uniform range limit %u KiB, storage %u MiB)", g_constRing == 1 ? "in one ring-wide uniform buffer, offsets in push constants" : g_constRing == 2 ? "in one ring-wide storage buffer, offsets in push constants" : "with per-draw dynamic offsets", lim.maxUniformBufferRange >> 10, lim.maxStorageBufferRange >> 20);
+    VkDescriptorSetLayoutBinding b0[4] = {};
+    const bool memTexels = VkMemTexels();
+    // (+ compute: the memexport vertex shaders run as compute shaders on GPUs without vertex-stage storage writes)
+    const VkShaderStageFlags kAllStages = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+    b0[0] = { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kAllStages, nullptr };
+    const VkDescriptorType stateType = g_constRing == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    b0[1] = { 1, stateType, 1, kAllStages, nullptr };
+    b0[2] = { 2, stateType, 1, kAllStages, nullptr };
     VkDescriptorSetLayoutCreateInfo l0{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    l0.bindingCount = 3;
+    if (memTexels) b0[3] = { 3, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, kAllStages, nullptr };   // (the guest memory as texels: binding 3)
+    l0.bindingCount = memTexels ? 4 : 3;
     l0.pBindings = b0;
     VK_CHECK(vkCreateDescriptorSetLayout(g_vk.device, &l0, nullptr, &r.setLayout0));
 
     VkDescriptorSetLayoutBinding b1[3] = {};
-    for (uint32_t i = 0; i < 3; i++) b1[i] = { i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, g_vk.texSlots, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr };
+    for (uint32_t i = 0; i < 3; i++) b1[i] = { i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, g_vk.texSlotsK[i], VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo l1{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     l1.bindingCount = 3;
     l1.pBindings = b1;
     VK_CHECK(vkCreateDescriptorSetLayout(g_vk.device, &l1, nullptr, &r.setLayout1));
 
     VkDescriptorSetLayout sets[2] = { r.setLayout0, r.setLayout1 };
-    VkPushConstantRange drawPc{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128 /* 2 x DrawConsts */ };
+    VkPushConstantRange drawPc[2] = { { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128 /* 2 x DrawConsts */ },
+                                      { VK_SHADER_STAGE_COMPUTE_BIT, 0, 64 /* the vertex block, for the memexport compute shaders */ } };
     VkPipelineLayoutCreateInfo pl{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pl.setLayoutCount = 2;
     pl.pSetLayouts = sets;
-    pl.pushConstantRangeCount = 1;
-    pl.pPushConstantRanges = &drawPc;
+    pl.pushConstantRangeCount = 2;
+    pl.pPushConstantRanges = drawPc;
     VK_CHECK(vkCreatePipelineLayout(g_vk.device, &pl, nullptr, &r.pipelineLayout));
 
-    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFrames }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * kFrames } };
+    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (g_constRing == 2 ? 3u : 1u) * kFrames }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * kFrames }, { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kFrames } };
     VkDescriptorPoolCreateInfo pci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     pci.maxSets = kFrames;
-    pci.poolSizeCount = 2;
+    pci.poolSizeCount = memTexels ? 3 : 2;
     pci.pPoolSizes = ps;
     VK_CHECK(vkCreateDescriptorPool(g_vk.device, &pci, nullptr, &r.staticPool));
     for (auto& f : r.frames)
@@ -497,13 +632,15 @@ void CreateLayouts()
         ai.pSetLayouts = &r.setLayout0;
         VK_CHECK(vkAllocateDescriptorSets(g_vk.device, &ai, &f.set0));
         VkDescriptorBufferInfo mem{ g_vk.guestBuffer, 0, VK_WHOLE_SIZE };
-        VkDescriptorBufferInfo ubo{ f.uniforms.buffer, 0, kStageStateSize };
-        VkWriteDescriptorSet w[3] = {};
-        for (uint32_t i = 0; i < 3; i++) { w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = f.set0; w[i].dstBinding = i; w[i].descriptorCount = 1; }
+        VkDescriptorBufferInfo ubo{ f.uniforms.buffer, 0, g_constRing ? VkDeviceSize(kUniformRingSize) : VkDeviceSize(kStageStateSize) };
+        VkWriteDescriptorSet w[4] = {};
+        for (uint32_t i = 0; i < 4; i++) { w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = f.set0; w[i].dstBinding = i; w[i].descriptorCount = 1; }
         w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[0].pBufferInfo = &mem;
-        w[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; w[1].pBufferInfo = &ubo;
-        w[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; w[2].pBufferInfo = &ubo;
-        vkUpdateDescriptorSets(g_vk.device, 3, w, 0, nullptr);
+        w[1].descriptorType = stateType; w[1].pBufferInfo = &ubo;
+        w[2].descriptorType = stateType; w[2].pBufferInfo = &ubo;
+        VkBufferView tv = memTexels ? VkGuestTexelView() : VK_NULL_HANDLE;
+        w[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; w[3].pTexelBufferView = &tv;
+        vkUpdateDescriptorSets(g_vk.device, memTexels ? 4 : 3, w, 0, nullptr);
     }
 }
 
@@ -545,6 +682,8 @@ void EnsureRTHeight(HostRT& rt, uint32_t rows)
     rows = std::min<uint32_t>(rows, MaxRtRows());
     if (rt.img.image && rt.img.height >= rows) return;
     uint32_t h = std::min<uint32_t>(std::max<uint32_t>((rows + 63) & ~63u, rt.img.image ? rt.img.height + rt.img.height / 4 : 0), MaxRtRows());
+    static const bool preAlloc = getenv("BO3_RT_PREALLOC") != nullptr;   // diagnostics: never grow (Intel UHD 600 crash after a growth)
+    if (preAlloc) h = MaxRtRows();
     VkFormat vf = rt.depth ? g_vk.depthFormat : ColorFormat(rt.format);
     uint32_t w = std::clamp<uint32_t>(rt.pitch, 1, 16384);
     VkImageUsageFlags common = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -651,31 +790,107 @@ struct PipelineDesc
 // Pipelines are compiled by background threads (~50 ms each when the driver's cache misses -
 // a new shader, a new map, or a translator update); draws needing one that is not ready are
 // skipped meanwhile. BO3_SYNC_SHADERS=1 compiles inline.
+// Build threads (pipelines, shaders) must not starve the game's own threads: on a 2-core PC
+// (Celeron N4020) a first run spends minutes compiling, and at normal priority the guest threads wait.
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void* GetCurrentThread();
+extern "C" __declspec(dllimport) int SetThreadPriority(void*, int);
+#endif
+// A backlog that does not shrink (a 2-core PC compiling a whole map while the game keeps both cores busy: the builders at below-normal priority
+// got almost no time - 160 pipelines waited 8 minutes) or the preload holding the load: the builders run above normal until it is done.
+static std::atomic<int> s_buildBoost{ 0 };   // 0 below normal, 1 normal (a backlog), 2 above normal (the preload holds the load)
+static void ApplyBuildPriority()
+{
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), s_buildBoost.load(std::memory_order_relaxed) - 1);   // BELOW_NORMAL / NORMAL / ABOVE_NORMAL
+#endif
+}
+static void LowerBuildThreadPriority()
+{
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), -1);   // THREAD_PRIORITY_BELOW_NORMAL
+#endif
+#ifdef __APPLE__
+    // utility QoS: the system keeps these on the efficiency cores and behind the game's threads (MoltenVK +
+    // the Metal compiler saturated every core while pipelines compiled: the game's frame rate collapsed)
+    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+#endif
+}
+// Mali's driver hung with several threads creating pipelines at once (a Mali-G68 MC4, driver r38): on Mali they are created one at a time
+// (BO3_SERIAL_PIPELINES=0|1 forces it either way)
+static std::mutex s_serialPipeLock;
+struct SerialPipeLock
+{
+    std::unique_lock<std::mutex> l;
+    SerialPipeLock()
+    {
+        static const bool on = getenv("BO3_SERIAL_PIPELINES") ? atoi(getenv("BO3_SERIAL_PIPELINES")) != 0 : g_vk.props.vendorID == 0x13B5;
+        if (on) l = std::unique_lock<std::mutex>(s_serialPipeLock);
+    }
+};
+static int BuildThreadCount(int normal)
+{
+    unsigned c = std::thread::hardware_concurrency();
+#ifdef __APPLE__
+    return std::min(normal, 3);   // (3 builders at default / user-initiated QoS: 2 left most pipelines 5-9 s late in the iPhone log; the game's threads are user-interactive)
+#endif
+    return c && c <= 2 ? 1 : normal;
+}
 std::atomic<uint64_t> g_pipelineUs{ 0 };
 std::mutex s_pipeLock;
 std::condition_variable s_pipeCv;
-std::deque<std::function<void()>> s_pipeJobs;
+struct PipeJob { std::atomic<uint64_t>* want; std::function<void()> fn; };
+std::vector<PipeJob> s_pipeJobs;   // the most recently wanted pipeline is built first
 std::atomic<int> s_pipeJobsPending{ 0 };
+std::atomic<uint64_t> g_workAdded{ 0 };     // shader + pipeline jobs ever queued (the loading bar)
+std::atomic<int> s_prewarmRemaining{ 0 };   // pipelines of the list not queued yet
 
-void PipelineWorker()
+// Pipeline prewarm (see PrewarmStep): while the previous runs' pipelines are being rebuilt - in the menu, with the CPU idle -
+// two extra builders help; later they only wake up when the queue is long.
+std::atomic<bool> s_prewarmActive{ false };
+
+void PipelineWorker(bool extra = false)
 {
     pthread_setname_np(pthread_self(), "pipeline-build");
+    LowerBuildThreadPriority();
     for (;;)
     {
         std::function<void()> job;
         {
             std::unique_lock lock(s_pipeLock);
-            s_pipeCv.wait(lock, [] { return !s_pipeJobs.empty(); });
-            job = std::move(s_pipeJobs.front());
-            s_pipeJobs.pop_front();
+            if (extra) s_pipeCv.wait(lock, [] { return !s_pipeJobs.empty() && (s_prewarmActive.load() || s_pipeJobs.size() > 24); });
+            else s_pipeCv.wait(lock, [] { return !s_pipeJobs.empty(); });
+            size_t best = 0;
+            uint64_t bestWant = 0;
+            for (size_t i = 0; i < s_pipeJobs.size(); i++)
+            {
+                uint64_t w = s_pipeJobs[i].want->load(std::memory_order_relaxed);
+                if (w >= bestWant) { bestWant = w; best = i; }   // (ties: the later request)
+            }
+            job = std::move(s_pipeJobs[best].fn);
+            s_pipeJobs[best] = std::move(s_pipeJobs.back());
+            s_pipeJobs.pop_back();
         }
+#ifdef __APPLE__
+        // a long queue (cold cache): default QoS so the missing geometry shows up soon; a short one (warm cache, only
+        // the odd new pipeline): utility, which keeps the Metal compiler on the efficiency cores and the game's frame rate up
+        // (iPhone logs: at utility QoS single pipelines took 5-9 s each - the Metal compiler service works at the caller's QoS - and draws stayed missing
+        // all that time; the game's own threads are user-interactive, so they still win the cores)
+        pthread_set_qos_class_self_np(s_pipeJobsPending.load() > 24 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT, 0);
+#endif
+        ApplyBuildPriority();
         job();
         s_pipeJobsPending--;
         // persist new pipelines every few seconds (the app may be killed at any time on Android)
         static std::atomic<int64_t> lastSave{ 0 };
         static std::mutex saveLock;
         int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (now - lastSave.load() >= 5 && saveLock.try_lock())
+#ifdef __APPLE__
+        const int64_t saveEvery = 30;   // (the blob is 16+ MB: serializing and writing it every 5 s took CPU from the game; backgrounding saves too)
+#else
+        const int64_t saveEvery = 5;
+#endif
+        if (now - lastSave.load() >= saveEvery && saveLock.try_lock())
         {
             lastSave = now;
             VkSavePipelineCache();
@@ -685,6 +900,215 @@ void PipelineWorker()
 }
 
 VkPipeline BuildPipeline(const PipelineDesc& d, VkShaderModule vsm, VkShaderModule psm);
+
+// ---- pipeline list: every pipeline a run asked for is appended to shadercache/pipelines_<mp|zm>.list; the next run rebuilds them
+// from the cached SPIR-V while the menu is up (the Metal compiler takes 2-3 s per pipeline: on iOS they used to compile
+// during the game, with the draws skipped and a few frames stalled until each was ready). The cache folder is wiped
+// whenever the translator changes, which drops this list too. BO3_PIPELINE_PREWARM=0/1 forces it off/on (default: Apple only).
+static bool PrewarmEnabled()
+{
+    static const bool e = [] {
+        const char* v = getenv("BO3_PIPELINE_PREWARM");
+#ifdef __APPLE__
+        return !v || atoi(v) != 0;
+#else
+        return v && atoi(v) != 0;
+#endif
+    }();
+    return e;
+}
+#ifndef BO3_EXE_KIND
+#define BO3_EXE_KIND "mp"
+#endif
+// Shader preload (shader_preload=1 in bo3recomp.ini, the launchers' "Shader loading" option): when the game starts loading a map, its
+// loading is held until the pipelines the previous runs of that map needed are built (shadercache/pipelines_<game>_<map>.list)
+static bool PreloadMode()
+{
+    static const bool on = getenv("BO3_SHADER_PRELOAD") ? atoi(getenv("BO3_SHADER_PRELOAD")) != 0 : ConfigValue("shader_preload") == "1";
+    return on;
+}
+// Community lists (share_shader_lists, default on when the online backend is configured): the pipelines a map needed are shared as hashes + render
+// state (no shader code, tools/supabase_shader_lists.sql); the list of the map being loaded is downloaded and the variants of a shader are built
+// as soon as one of them is needed.
+static bool CommunityEnabled()   // receiving lists (needs the online backend); share_shader_lists=off turns the whole thing off
+{
+    static const bool on = ConfigValue("share_shader_lists") != "off" && !ConfigValue("supabase_url").empty() && !ConfigValue("supabase_key").empty() &&
+                           !getenv("BO3_NO_COMMUNITY_LISTS");
+    return on;
+}
+static bool CommunityShare()     // sending this device's lists: only after the player accepted (share_shader_lists=1; asked once, video_options.cpp)
+{
+    static const bool on = CommunityEnabled() && ConfigValue("share_shader_lists") == "1";
+    return on;
+}
+// How long a draw that writes memory (memexport) may wait for its shader / pipeline to finish compiling before it is skipped (its exports
+// feed later draws: skipped, the character's vertices / the video frame are stale for a frame or two; waiting, the whole game freezes - 5-9 s
+// on a 2-core PC when a wave brings new shaders). 8 s; Apple keeps 30 s (its compiler takes longer and a skipped video decode shows for long).
+// BO3_MX_WAIT_MS overrides.
+static std::chrono::milliseconds MemexportWaitCap()
+{
+    static const int ms = getenv("BO3_MX_WAIT_MS") ? atoi(getenv("BO3_MX_WAIT_MS"))
+#ifdef __APPLE__
+                                                  : 30000;
+#else
+                                                  : 8000;
+#endif
+    return std::chrono::milliseconds(ms);
+}
+static bool ListRecording() { return PrewarmEnabled() || PreloadMode() || CommunityEnabled(); }
+static void CommunityQueueUpload(const PipelineDesc& d);
+static void CommunityRelated(const PipelineDesc& d);
+static const char* kPipeListPath = "shadercache/pipelines_" BO3_EXE_KIND ".list";   // (one per game: the iOS app holds both)
+static size_t PipeListMax() { return PreloadMode() ? 8000 : 1500; }   // (the preload keeps everything the mode ever needed)
+struct PipeListState
+{
+    FILE* f = nullptr;
+    std::unordered_set<std::string> seen;
+    std::vector<PipelineDesc> list;   // what the previous runs asked for, oldest first
+    bool loaded = false;
+};
+static PipeListState s_pl;
+
+static void PipeListLoad()
+{
+    if (s_pl.loaded) return;
+    s_pl.loaded = true;
+    const uint32_t magic = 0x314C5750, sz = uint32_t(sizeof(PipelineDesc));
+    std::vector<PipelineDesc> all;
+    bool ok = false;
+    if (FILE* f = fopen(kPipeListPath, "rb"))
+    {
+        uint32_t h[2] = {};
+        fseek(f, 0, SEEK_END);
+        long len = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (fread(h, 4, 2, f) == 2 && h[0] == magic && h[1] == sz && len >= 8 && (len - 8) % long(sz) == 0)
+        {
+            ok = true;
+            PipelineDesc d;
+            while (fread(&d, sizeof(d), 1, f) == 1) all.push_back(d);
+        }
+        fclose(f);
+    }
+    const size_t maxList = PipeListMax();
+    bool rewrite = !ok || all.size() > maxList + maxList / 4;
+    if (all.size() > maxList) all.erase(all.begin(), all.end() - ptrdiff_t(maxList));
+    if (rewrite)
+    {
+        std::error_code ec;
+        std::filesystem::create_directories("shadercache", ec);
+        std::string tmp = std::string(kPipeListPath) + ".tmp";
+        if (FILE* f = fopen(tmp.c_str(), "wb"))
+        {
+            bool w = fwrite(&magic, 4, 1, f) == 1 && fwrite(&sz, 4, 1, f) == 1;
+            for (auto& d : all) w = w && fwrite(&d, sizeof(d), 1, f) == 1;
+            fclose(f);
+            if (w) std::rename(tmp.c_str(), kPipeListPath); else std::remove(tmp.c_str());
+        }
+    }
+    s_pl.f = fopen(kPipeListPath, "ab");
+    for (auto& d : all) s_pl.seen.insert(std::string((const char*)&d, sizeof(d)));
+    s_pl.list = std::move(all);
+}
+
+static void PipeListRecord(const PipelineDesc& d)
+{
+    if (!ListRecording()) return;
+    PipeListLoad();
+    if (!s_pl.f || !s_pl.seen.insert(std::string((const char*)&d, sizeof(d))).second) return;
+    fwrite(&d, sizeof(d), 1, s_pl.f);
+    fflush(s_pl.f);
+}
+
+// ---- per-map pipeline lists (the preload): pipelines a draw used while that map was loaded
+struct MapListState
+{
+    FILE* f = nullptr;
+    std::unordered_set<std::string> seen;
+    std::vector<PipelineDesc> list;
+    uint32_t id = 0;   // request id of the map (0 = none: menus)
+    std::string name;
+};
+static MapListState s_ml;
+
+static std::string MapListPath(const std::string& map) { return std::string("shadercache/pipelines_" BO3_EXE_KIND "_") + map + ".list"; }
+
+static void ReadPipeList(const std::string& path, std::vector<PipelineDesc>& out)
+{
+    const uint32_t magic = 0x314C5750, sz = uint32_t(sizeof(PipelineDesc));
+    out.clear();
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;
+    uint32_t h[2] = {};
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fread(h, 4, 2, f) == 2 && h[0] == magic && h[1] == sz && len >= 8 && (len - 8) % long(sz) == 0)
+    {
+        PipelineDesc d;
+        while (fread(&d, sizeof(d), 1, f) == 1) out.push_back(d);
+    }
+    fclose(f);
+}
+
+static void MapListOpen(const std::string& map, uint32_t id)
+{
+    if (s_ml.f) { fclose(s_ml.f); s_ml.f = nullptr; }
+    s_ml.seen.clear();
+    s_ml.list.clear();
+    s_ml.id = id;
+    s_ml.name = map;
+    if (map.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories("shadercache", ec);
+    ReadPipeList(MapListPath(map), s_ml.list);
+    for (auto& d : s_ml.list) s_ml.seen.insert(std::string((const char*)&d, sizeof(d)));
+    const bool fresh = s_ml.list.empty();
+    s_ml.f = fopen(MapListPath(map).c_str(), fresh ? "wb" : "ab");
+    if (s_ml.f && fresh)
+    {
+        const uint32_t magic = 0x314C5750, sz = uint32_t(sizeof(PipelineDesc));
+        fwrite(&magic, 4, 1, s_ml.f);
+        fwrite(&sz, 4, 1, s_ml.f);
+        fflush(s_ml.f);
+    }
+}
+
+static void MapListRecord(const PipelineDesc& d)
+{
+    if (!s_ml.f || !s_ml.seen.insert(std::string((const char*)&d, sizeof(d))).second) return;
+    fwrite(&d, sizeof(d), 1, s_ml.f);
+    fflush(s_ml.f);
+    CommunityQueueUpload(d);
+}
+
+// GPUs without vertex-stage storage writes (Apple, some Mali) run a memexport vertex shader as a compute shader as well (video
+// decoding, skinning: its results feed later frames, a draw that is skipped leaves green blocks in a video). Its pipeline took
+// seconds to build (Metal) on the command processor thread: a pipeline thread builds it ahead.
+static void MxPipelineKick(ShaderEntry& e)
+{
+    if (!e.mxModule || !(g_vk.storeFlags & 1) || e.mxPipe) return;
+    int expect = 0;
+    if (!e.mxBg.compare_exchange_strong(expect, 1)) return;
+    ShaderEntry* pe = &e;
+    auto job = [pe] {
+        VkComputePipelineCreateInfo ci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, pe->mxModule, "main", nullptr };
+        ci.layout = r.pipelineLayout;
+        VkPipeline p = VK_NULL_HANDLE;
+        { SerialPipeLock sl; if (vkCreateComputePipelines(g_vk.device, g_vk.pipelineCache, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE; }
+        pe->mxPipeBg.store(p);
+        pe->mxBg.store(p ? 2 : 3, std::memory_order_release);
+    };
+    s_pipeJobsPending++;
+    g_workAdded++;
+    {
+        std::lock_guard lock(s_pipeLock);
+        e.mxWant.store(r.swapCount, std::memory_order_relaxed);
+        s_pipeJobs.push_back({ &e.mxWant, job });
+    }
+    s_pipeCv.notify_all();
+}
 
 VkPipeline GetPipeline(const PipelineDesc& d)
 {
@@ -697,6 +1121,7 @@ VkPipeline GetPipeline(const PipelineDesc& d)
     if (it == r.pipelines.end())
     {
         auto* e = r.pipelines.emplace(std::string(key), std::make_unique<R::PipeEntry>()).first->second.get();
+        PipeListRecord(d);
         ShaderEntry& vse = *r.shaders[d.vs];
         VkShaderModule vsm = vse.module, psm = r.shaders[d.ps]->module;
         if (d.gs && !g_vk.hasGs)
@@ -716,21 +1141,39 @@ VkPipeline GetPipeline(const PipelineDesc& d)
         if (sync) job();
         else
         {
-            static std::once_flag started;
-            std::call_once(started, [] { for (int i = 0; i < 3; i++) std::thread(PipelineWorker).detach(); });
+            static HostOnceFlag started;
+            HostCallOnce(started, [] {
+                for (int i = 0, n = BuildThreadCount(3); i < n; i++) std::thread([] { PipelineWorker(false); }).detach();
+                if (ListRecording())
+                {
+                    // the preload runs while nothing else needs the cores (menu / loading screen): more builders for it (not on Apple: the
+                    // Metal compiler already uses every core and the system kills an app that starves the game's threads)
+                    int extra = 2;
+#ifndef __APPLE__
+                    if (PreloadMode()) extra = std::clamp(int(std::thread::hardware_concurrency()) - 3, 2, 6);
+#endif
+                    if (std::thread::hardware_concurrency() <= 2) extra = PreloadMode() ? 1 : 0;   // (more builders than cores starve the game)
+                    for (int i = 0; i < extra; i++) std::thread([] { PipelineWorker(true); }).detach();
+                }
+            });
             s_pipeJobsPending++;
+            g_workAdded++;
             {
                 std::lock_guard lock(s_pipeLock);
-                s_pipeJobs.push_back(job);
+                e->want.store(r.swapCount, std::memory_order_relaxed);
+                s_pipeJobs.push_back({ &e->want, job });
             }
-            s_pipeCv.notify_one();
+            s_pipeCv.notify_all();
         }
+        it = r.pipelines.find(key);
+        CommunityRelated(d);
         it = r.pipelines.find(key);
     }
     R::PipeEntry& e = *it->second;
+    if (s_ml.f && e.mapId != s_ml.id) { e.mapId = s_ml.id; MapListRecord(d); }
     if (e.state.load(std::memory_order_acquire) != 1)
     {
-        if (e.state.load() == 0) r.pipelinePendingSkips++;
+        if (e.state.load() == 0) { r.pipelinePendingSkips++; e.want.store(r.swapCount, std::memory_order_relaxed); }
         return VK_NULL_HANDLE;
     }
     lastDesc = d;
@@ -943,8 +1386,14 @@ VkPipeline BuildPipeline(const PipelineDesc& d, VkShaderModule vsm, VkShaderModu
     gp.layout = r.pipelineLayout;
     VkPipeline p = VK_NULL_HANDLE;
     auto t0 = std::chrono::steady_clock::now();
-    VkResult res = vkCreateGraphicsPipelines(g_vk.device, g_vk.pipelineCache, 1, &gp, nullptr, &p);
-    g_pipelineUs += uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    VkResult res;
+    { SerialPipeLock sl; res = vkCreateGraphicsPipelines(g_vk.device, g_vk.pipelineCache, 1, &gp, nullptr, &p); }
+    const double createMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    g_pipelineUs += uint64_t(createMs * 1000.0);
+    // (which pipelines are the slow ones: on iOS Metal took 20-37 s for some; the shader hashes name them in the shader dumps / base pack)
+    if (static const double slowMs = getenv("BO3_SLOW_PIPELINE_MS") ? atof(getenv("BO3_SLOW_PIPELINE_MS")) : 2000.0; createMs >= slowMs)
+        LogWarn("renderer: slow pipeline %.1f s: vs %016llx ps %016llx gs %d colors %u depth %d blend0 0x%08X", createMs / 1000.0,
+                (unsigned long long)d.vs, (unsigned long long)d.ps, int(d.gs), d.colorCount, int(d.depth), d.blend[0]);
     if (res != VK_SUCCESS) { LogError("renderer: pipeline creation failed (%d)", int(res)); p = VK_NULL_HANDLE; }
     return p;
 }
@@ -1180,9 +1629,10 @@ int tiled2D(int x, int y, uint pitchAligned, int log2bpb) {
     return ((y & 1) << 4) | (pipe << 6) | (bank << 11) | (oib & 15) | (((oib >> 4) & 1) << 5) | (((oib >> 5) & 7) << 8) | ((oib >> 8) << 12);
 }
 uint swapE(uint v, uint e) {
-    if (e == 1u) return ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
-    if (e == 2u || e == 4u || e == 5u) return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
-    if (e == 3u) return (v >> 16) | (v << 16);
+    // (bitfield ops: Intel's Windows driver miscompiles the shift-and-mask byte swap)
+    if (e == 1u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 8, 8), v, 8, 8), bitfieldExtract(v, 24, 8), 16, 8), v >> 16, 24, 8);
+    if (e == 2u || e == 4u || e == 5u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 24, 8), bitfieldExtract(v, 16, 8), 8, 8), bitfieldExtract(v, 8, 8), 16, 8), v, 24, 8);
+    if (e == 3u) return bitfieldInsert(v >> 16, v, 16, 16);
     return v;
 }
 uint packN(float v, uint number, uint bits) {
@@ -1365,6 +1815,7 @@ void Resolve()
     // rect is in pixels; the source RT is stored in sample space (see RendererDraw)
     const uint32_t msaa = uint32_t(surface.msaa_samples);
     const float S = SurfaceScale(surface.surface_pitch, msaa);
+    const float shr = SceneShare(surface.surface_pitch);   // (the scene's surfaces drawn smaller: only that part of the source is meant)
     float ssx, ssy;   // guest pixel -> host sample grid
     HostGrid(uint32_t(msaa), surface.surface_pitch, ssx, ssy);
     uint32_t pitch = surface.surface_pitch;
@@ -1376,7 +1827,7 @@ void Resolve()
     // averaging (colour) or picking (depth) the samples.
     auto copyRect = [&](VkCommandBuffer cmd, HostRT& from, VkImageObj& dst, bool depth) {
         VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-        if (ssx == 1 && ssy == 1)
+        if (ssx == 1 && ssy == 1 && shr >= 1.0f)
         {
             VkImageCopy rc{};
             rc.srcSubresource = { aspect, 0, 0, 1 };
@@ -1391,8 +1842,8 @@ void Resolve()
             VkImageBlit b{};
             b.srcSubresource = { aspect, 0, 0, 1 };
             b.dstSubresource = b.srcSubresource;
-            b.srcOffsets[0] = { R(x0 * ssx), R(y0 * ssy), 0 };
-            b.srcOffsets[1] = { R(x1 * ssx), std::min<int>(R(y1 * ssy), int(from.img.height)), 1 };
+            b.srcOffsets[0] = { R(x0 * ssx * shr), R(y0 * ssy * shr), 0 };
+            b.srcOffsets[1] = { R(x1 * ssx * shr), std::min<int>(R(y1 * ssy * shr), int(from.img.height)), 1 };
             b.dstOffsets[0] = { R(x0 * S), R(y0 * S), 0 };
             b.dstOffsets[1] = { R(x1 * S), std::min<int>(R(y1 * S), int(dst.height)), 1 };
             vkCmdBlitImage(cmd, from.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
@@ -1510,10 +1961,17 @@ void Resolve()
         // Only resolves read back through memory are written there (each one forces a GPU
         // sync before the next CPU-visible fence). BO3_RESOLVE_MEM_ALL=1 writes all of them.
         static const bool allMem = getenv("BO3_RESOLVE_MEM_ALL") != nullptr;
-        if (!noResolveMem && (allMem || TextureCacheResolveNeedsMemory(destBase)))
+        const bool toMem = !noResolveMem && (allMem || TextureCacheResolveNeedsMemory(destBase));
+        if (toMem)
             ResolveToMemory(cmd, *src, x0, y0, x1, y1, destBase, destPitch.copy_dest_pitch, Reg<reg::RB_COPY_DEST_INFO>(), ssx, ssy);
         TimingMark("resolve to memory");
-        if (TimingMode() >= 2) TimingMarkRaw("resolve to memory");
+        if (TimingMode() >= 2)
+        {
+            char lb[120];
+            snprintf(lb, sizeof(lb), "resolve to memory %s dest %08X rect %dx%d src %ux%u fmt %u destfmt %u", toMem ? "COMPUTE" : "none", destBase, x1 - x0, y1 - y0,
+                     src->img.width, src->img.height, uint32_t(src->format), uint32_t(Reg<reg::RB_COPY_DEST_INFO>().copy_dest_format));
+            TimingMarkRaw(lb);
+        }
         uint32_t dw = uint32_t(std::ceil(std::max<uint32_t>(destPitch.copy_dest_pitch, uint32_t(x1)) * S)), dh = uint32_t(std::ceil(std::max<uint32_t>(destPitch.copy_dest_height, uint32_t(y1)) * S));
         auto& res = r.resolved[destBase];
         if (!res.img.image || res.img.width < dw || res.img.height < dh || res.img.format != src->img.format)
@@ -1620,7 +2078,7 @@ void RendererInit()
     ShaderCacheInit();
     if (const char* e = getenv("BO3_RENDER_SCALE")) g_scale = float(std::lround(std::clamp(float(atof(e)), 0.25f, 4.0f) * 60)) / 60.0f;
     Log("renderer: internal scale x%g", g_scale);
-    for (int i = 0; i < 4; i++) std::thread(ShaderWorker).detach();
+    for (int i = 0, n = BuildThreadCount(4); i < n; i++) std::thread(ShaderWorker).detach();
     TextureCacheInit(r.setLayout1);
     r.ready = true;
     Log("renderer: ready");
@@ -1643,6 +2101,7 @@ struct ShaderCacheHeader
     uint8_t memexportConsts[4], memexportConstCount, pad[3];
     uint64_t constChunks, fetchVec4;
     uint32_t rectWords, quadWords;   // VS variants without geometry shaders (after the main SPIR-V)
+    uint32_t mxWords;                // the memexport compute variant (after those)
     uint8_t vfFlags[96];
     uint16_t vfStride[96], vfMinOff[96], vfMaxEnd[96];
 };
@@ -1657,8 +2116,8 @@ std::string ShaderCachePath(uint64_t h)
 void ShaderCacheInit()
 {
     std::string id = std::string(ShaderTranslatorBuildId()) + " / " + std::to_string(sizeof(ShaderCacheHeader)) +
-                     (g_vk.texSlots < 32 ? " / slots " + std::to_string(g_vk.texSlots) : std::string()) +
-                     (g_vk.storeFlags ? " / stores " + std::to_string(g_vk.storeFlags) : std::string());
+                     (g_vk.texSlotsK[0] < 32 || g_vk.texSlotsK[1] < 32 || g_vk.texSlotsK[2] < 32 ? " / slots " + std::to_string(g_vk.texSlotsK[0]) + "." + std::to_string(g_vk.texSlotsK[1]) + "." + std::to_string(g_vk.texSlotsK[2]) : std::string()) +
+                     (g_vk.storeFlags ? " / stores " + std::to_string(g_vk.storeFlags) : std::string()) + (g_constRing ? " / ring" + std::to_string(g_constRing) : "");
     std::string versionPath = std::string(kShaderCacheDir) + "/version";
     char buf[128] = {};
     if (FILE* f = fopen(versionPath.c_str(), "r")) { size_t n = fread(buf, 1, sizeof(buf) - 1, f); buf[n] = 0; fclose(f); }
@@ -1688,6 +2147,8 @@ bool ShaderCacheLoad(uint64_t h, TranslatedShader& t)
         memcpy(t.memexportConsts, hd.memexportConsts, 4); t.memexportConstCount = hd.memexportConstCount;
         t.constChunks = hd.constChunks; t.fetchVec4 = hd.fetchVec4;
         memcpy(t.vfFlags, hd.vfFlags, sizeof(hd.vfFlags)); memcpy(t.vfStride, hd.vfStride, sizeof(hd.vfStride));
+        t.vfUsedCount = 0;
+        for (uint32_t p = 0; p < 96; p++) if (t.vfFlags[p] & 1) t.vfUsed[t.vfUsedCount++] = uint8_t(p);
         memcpy(t.vfMinOff, hd.vfMinOff, sizeof(hd.vfMinOff)); memcpy(t.vfMaxEnd, hd.vfMaxEnd, sizeof(hd.vfMaxEnd));
         if (ok && hd.rectWords < (16u << 20) && hd.quadWords < (16u << 20))
         {
@@ -1695,7 +2156,13 @@ bool ShaderCacheLoad(uint64_t h, TranslatedShader& t)
             t.spirvQuad.resize(hd.quadWords);
             ok = fread(t.spirvRect.data(), 4, hd.rectWords, f) == hd.rectWords && fread(t.spirvQuad.data(), 4, hd.quadWords, f) == hd.quadWords;
         }
+        if (ok && hd.mxWords < (16u << 20))
+        {
+            t.spirvMx.resize(hd.mxWords);
+            ok = fread(t.spirvMx.data(), 4, hd.mxWords, f) == hd.mxWords;
+        }
         if (ok && !t.pixel && ShaderTranslatorPrimEmu() && (t.spirvRect.empty() || t.spirvQuad.empty())) ok = false;   // (translate again)
+        if (ok && !t.pixel && t.memexports && (g_vk.storeFlags & 1) && t.spirvMx.empty()) ok = false;
     }
     fclose(f);
     return ok;
@@ -1714,11 +2181,13 @@ void ShaderCacheStore(uint64_t h, const TranslatedShader& t)
     memcpy(hd.vfFlags, t.vfFlags, sizeof(hd.vfFlags)); memcpy(hd.vfStride, t.vfStride, sizeof(hd.vfStride));
     memcpy(hd.vfMinOff, t.vfMinOff, sizeof(hd.vfMinOff)); memcpy(hd.vfMaxEnd, t.vfMaxEnd, sizeof(hd.vfMaxEnd));
     hd.quadWords = uint32_t(t.spirvQuad.size());
+    hd.mxWords = uint32_t(t.spirvMx.size());
     std::string path = ShaderCachePath(h), tmp = path + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return;
     bool ok = fwrite(&hd, sizeof(hd), 1, f) == 1 && fwrite(t.spirv.data(), 4, t.spirv.size(), f) == t.spirv.size() &&
-              fwrite(t.spirvRect.data(), 4, t.spirvRect.size(), f) == t.spirvRect.size() && fwrite(t.spirvQuad.data(), 4, t.spirvQuad.size(), f) == t.spirvQuad.size();
+              fwrite(t.spirvRect.data(), 4, t.spirvRect.size(), f) == t.spirvRect.size() && fwrite(t.spirvQuad.data(), 4, t.spirvQuad.size(), f) == t.spirvQuad.size() &&
+              fwrite(t.spirvMx.data(), 4, t.spirvMx.size(), f) == t.spirvMx.size();
     fclose(f);
     if (ok) std::rename(tmp.c_str(), path.c_str()); else std::remove(tmp.c_str());
 }
@@ -1740,6 +2209,7 @@ void BuildShader(uint64_t h, uint32_t type, ShaderEntry& e, std::vector<uint32_t
     e.module = MakeModule(e.t.spirv);
     if (!e.t.spirvRect.empty()) e.rectModule = MakeModule(e.t.spirvRect);
     if (!e.t.spirvQuad.empty()) e.quadModule = MakeModule(e.t.spirvQuad);
+    if (!e.t.spirvMx.empty()) e.mxModule = MakeModule(e.t.spirvMx);
     e.state.store(1, std::memory_order_release);
     static std::atomic<uint64_t> totalUs{ 0 };
     totalUs += uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
@@ -1755,6 +2225,7 @@ std::atomic<int> s_jobsPending{ 0 };
 void ShaderWorker()
 {
     pthread_setname_np(pthread_self(), "shader-compile");
+    LowerBuildThreadPriority();
     for (;;)
     {
         ShaderJob j;
@@ -1764,6 +2235,7 @@ void ShaderWorker()
             j = std::move(s_jobs.front());
             s_jobs.pop_front();
         }
+        ApplyBuildPriority();
         BuildShader(j.h, j.type, *j.e, std::move(j.code));
         s_jobsPending--;
     }
@@ -1818,6 +2290,8 @@ void RendererShaderSet(uint32_t type, uint64_t h, std::vector<uint32_t> code)
     static const char* dumpDir = getenv("BO3_DUMP_SHADERS");
     if (dumpDir)
     {
+        static const bool made = [&] { std::error_code ec; std::filesystem::create_directories(dumpDir, ec); return true; }();   // (the folder is made on first use)
+        (void)made;
         char path[512];
         snprintf(path, sizeof(path), "%s/%s_%016llx.bin", dumpDir, type == 0 ? "vs" : "ps", (unsigned long long)h);
         if (FILE* f = fopen(path, "wb")) { fwrite(code.data(), 4, code.size(), f); fclose(f); }
@@ -1832,17 +2306,473 @@ void RendererShaderSet(uint32_t type, uint64_t h, std::vector<uint32_t> code)
         e->module = MakeModule(e->t.spirv);
         if (!e->t.spirvRect.empty()) e->rectModule = MakeModule(e->t.spirvRect);
         if (!e->t.spirvQuad.empty()) e->quadModule = MakeModule(e->t.spirvQuad);
+        if (!e->t.spirvMx.empty()) e->mxModule = MakeModule(e->t.spirvMx);
         e->state.store(1, std::memory_order_release);
         return;
     }
     static const bool sync = getenv("BO3_SYNC_SHADERS") != nullptr;
     if (sync) { BuildShader(h, type, *e, std::move(code)); return; }
     s_jobsPending++;
+    g_workAdded++;
     {
         std::lock_guard lock(s_jobLock);
         s_jobs.push_back({ h, type, e, std::move(code) });
     }
     s_jobCv.notify_one();
+}
+
+// Rebuilds the pipelines of the previous runs (shadercache/pipelines.list) from the cached SPIR-V, a few per frame, on the
+// command processor thread (it owns r.shaders); the build threads do the compiling. Draws that ask for one of them later
+// find it ready. Menu frames are light (a few dozen draws) so up to 28 may be queued; in a game frame only a trickle.
+// ---- the shader base pack (shaderbase_<game>.pack, made by tools/make_shader_pack.py from recorded sessions): what travels between platforms -
+// the Xenos microcode of the shaders and the pipelines each map needs (no GPU code: every device compiles its own). With the preload on the
+// pack's shaders are translated here, on this device with this device's options, and its pipelines are built before the match.
+struct PackShader { uint32_t type, off, dwords; };
+struct PackPipe { uint32_t map; PipelineDesc d; };
+static struct ShaderPack
+{
+    bool tried = false, ok = false;
+    std::unordered_map<uint64_t, PackShader> shaders;
+    std::vector<uint32_t> blob;
+    std::vector<std::string> maps;
+    std::vector<PackPipe> pipes;
+} s_pack;
+
+static void ShaderPackLoad()
+{
+    if (s_pack.tried) return;
+    s_pack.tried = true;
+    std::vector<uint8_t> f;
+    if (!HostLoadAsset("shaderbase_" BO3_EXE_KIND ".pack", f)) { Log("renderer: no shader base pack"); return; }
+    struct Hd { uint32_t magic, version, descSize, nShaders, nMaps, nPipes, blobWords, pad; } hd;
+    if (f.size() < sizeof(hd)) return;
+    memcpy(&hd, f.data(), sizeof(hd));
+    if (hd.magic != 0x50533342u || hd.version != 1 || hd.descSize != sizeof(PipelineDesc))
+    {
+        Log("renderer: shader base pack ignored (made for another build: desc %u, mine %zu)", hd.descSize, sizeof(PipelineDesc));
+        return;
+    }
+    size_t p = sizeof(hd);
+    const size_t need = p + size_t(hd.nMaps) * 48 + size_t(hd.nShaders) * 24 + size_t(hd.nPipes) * (8 + hd.descSize) + size_t(hd.blobWords) * 4;
+    if (f.size() < need) { LogWarn("renderer: shader base pack truncated"); return; }
+    for (uint32_t i = 0; i < hd.nMaps; i++, p += 48) s_pack.maps.emplace_back(reinterpret_cast<const char*>(&f[p]), strnlen(reinterpret_cast<const char*>(&f[p]), 48));
+    struct ShRec { uint64_t h; uint32_t type, dwords, off, pad; };
+    for (uint32_t i = 0; i < hd.nShaders; i++, p += 24)
+    {
+        ShRec s; memcpy(&s, &f[p], 24);
+        s_pack.shaders[s.h] = { s.type, s.off, s.dwords };
+    }
+    for (uint32_t i = 0; i < hd.nPipes; i++, p += 8 + hd.descSize)
+    {
+        PackPipe pp; memcpy(&pp.map, &f[p], 4); memcpy(&pp.d, &f[p + 8], hd.descSize);
+        s_pack.pipes.push_back(pp);
+    }
+    s_pack.blob.resize(hd.blobWords);
+    memcpy(s_pack.blob.data(), &f[p], size_t(hd.blobWords) * 4);
+    s_pack.ok = true;
+    Log("renderer: shader base pack: %u shaders, %u pipelines, %u maps", hd.nShaders, hd.nPipes, hd.nMaps);
+}
+
+// A pack pipeline as this device builds it (the recording device's depth format; devices without extended dynamic state need per-draw
+// state in the key, which the pack does not have: they take no pipelines from it)
+static bool PackAdjust(PipelineDesc& d)
+{
+    if (!g_vk.hasEds) return false;
+    if (d.depth == VK_FORMAT_D24_UNORM_S8_UINT || d.depth == VK_FORMAT_D32_SFLOAT_S8_UINT) d.depth = g_vk.depthFormat;
+    return true;
+}
+
+// 1 ready, 2 being translated (try again later), 0 unknown. Shaders come from the translation cache, else from the pack's microcode.
+static int EnsureShader(uint64_t h)
+{
+    auto it = r.shaders.find(h);
+    if (it != r.shaders.end()) { const int st = it->second->state.load(std::memory_order_acquire); return st == 1 ? 1 : st == 0 ? 2 : 0; }
+    TranslatedShader t;
+    if (ShaderCacheLoad(h, t))
+    {
+        ShaderEntry* e = r.shaders.emplace(h, std::make_unique<ShaderEntry>()).first->second.get();
+        e->t = std::move(t);
+        e->module = MakeModule(e->t.spirv);
+        if (!e->t.spirvRect.empty()) e->rectModule = MakeModule(e->t.spirvRect);
+        if (!e->t.spirvQuad.empty()) e->quadModule = MakeModule(e->t.spirvQuad);
+        if (!e->t.spirvMx.empty()) e->mxModule = MakeModule(e->t.spirvMx);
+        e->state.store(1, std::memory_order_release);
+        return 1;
+    }
+    auto ps = s_pack.shaders.find(h);
+    if (!s_pack.ok || ps == s_pack.shaders.end()) return 0;
+    ShaderEntry* e = r.shaders.emplace(h, std::make_unique<ShaderEntry>()).first->second.get();
+    std::vector<uint32_t> code(s_pack.blob.begin() + ps->second.off, s_pack.blob.begin() + ps->second.off + ps->second.dwords);
+    s_jobsPending++;
+    g_workAdded++;
+    {
+        std::lock_guard lock(s_jobLock);
+        s_jobs.push_back({ h, ps->second.type, e, std::move(code) });
+    }
+    s_jobCv.notify_one();
+    return 2;
+}
+
+namespace {   // (the same unnamed namespace as the forward declarations above)
+// ---- community lists: upload what this device saw, download what others saw (hashes + render state only)
+static struct Community
+{
+    std::mutex lock;
+    std::vector<std::string> pending;              // base64 records not on the server yet
+    std::unordered_set<std::string> known;         // records on the server or queued (under lock)
+    std::vector<PipelineDesc> incoming;            // downloaded list of the map being loaded (under lock)
+    std::atomic<bool> incomingReady{ false };
+    std::unordered_map<uint64_t, std::vector<PipelineDesc>> byShader;   // command processor thread only
+    std::chrono::steady_clock::time_point lastFlush = std::chrono::steady_clock::now();
+} s_cm;
+
+static std::string B64Encode(const uint8_t* p, size_t n)
+{
+    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    for (size_t i = 0; i < n; i += 3)
+    {
+        uint32_t v = uint32_t(p[i]) << 16 | (i + 1 < n ? uint32_t(p[i + 1]) << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        o += t[v >> 18 & 63]; o += t[v >> 12 & 63];
+        o += i + 1 < n ? t[v >> 6 & 63] : '='; o += i + 2 < n ? t[v & 63] : '=';
+    }
+    return o;
+}
+static bool B64Decode(const std::string& s, std::vector<uint8_t>& out)
+{
+    out.clear();
+    uint32_t acc = 0; int bits = 0;
+    for (char c : s)
+    {
+        int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+        if (c == '=') break;
+        if (v < 0) return false;
+        acc = acc << 6 | uint32_t(v); bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back(uint8_t(acc >> bits)); }
+    }
+    return true;
+}
+static PipelineDesc CanonDesc(PipelineDesc d)   // (the recording device's depth format must not matter)
+{
+    if (d.depth == VK_FORMAT_D32_SFLOAT_S8_UINT) d.depth = VK_FORMAT_D24_UNORM_S8_UINT;
+    return d;
+}
+static std::string DeviceKey() { return VkDeviceKey(); }
+static std::vector<std::pair<std::string, std::string>> CommunityHeaders()
+{
+    const std::string key = ConfigValue("supabase_key");
+    return { { "apikey", key }, { "Authorization", "Bearer " + key }, { "Content-Type", "application/json" } };
+}
+
+static void CommunityQueueUpload(const PipelineDesc& d)   // (command processor thread, a pipeline new to this map's list)
+{
+    if (!CommunityShare() || !g_vk.hasEds || s_ml.name.empty()) return;
+    const PipelineDesc c = CanonDesc(d);
+    const std::string rec = B64Encode(reinterpret_cast<const uint8_t*>(&c), sizeof(c));
+    std::lock_guard<std::mutex> lock(s_cm.lock);
+    if (s_cm.known.insert(rec).second) s_cm.pending.push_back(rec);
+}
+
+static void CommunityFlush(const std::string& map)   // (any thread; the upload runs in its own thread)
+{
+    if (!CommunityShare() || map.empty()) return;
+    std::vector<std::string> v;
+    {
+        std::lock_guard<std::mutex> lock(s_cm.lock);
+        v.swap(s_cm.pending);
+    }
+    s_cm.lastFlush = std::chrono::steady_clock::now();
+    if (v.empty()) return;
+    Log("renderer: community lists: sending %zu pipelines of %s", v.size(), map.c_str());
+    std::thread([map, v] {
+        const std::string url = ConfigValue("supabase_url") + "/rest/v1/rpc/shader_lists_upload";
+        for (size_t i = 0; i < v.size(); i += 300)
+        {
+            std::string body = "{\"p_game\":\"" BO3_EXE_KIND "\",\"p_map\":\"" + map + "\",\"p_device\":\"" + DeviceKey() + "\",\"p_desc_size\":" + std::to_string(sizeof(PipelineDesc)) + ",\"p_recs\":[";
+            for (size_t k = i; k < v.size() && k < i + 300; k++) body += std::string(k > i ? "," : "") + "\"" + v[k] + "\"";
+            body += "]}";
+            HttpResponse rs = HttpRequest("POST", url, CommunityHeaders(), body, 15000);
+            if (rs.status / 100 != 2) LogWarn("renderer: community lists: upload failed (%d %s)", rs.status, rs.error.c_str());
+        }
+    }).detach();
+}
+
+// Downloads the list of `map` (stream thread, before the preload gate): a day-old copy on disk is used as is, an older one when offline.
+static void CommunityFetch(const std::string& map)
+{
+    if (!CommunityEnabled() || map.empty() || !g_vk.hasEds) return;
+    const std::string path = std::string("shadercache/community_" BO3_EXE_KIND "_") + map + ".json";
+    std::string json;
+    bool fresh = false;
+    std::error_code ec;
+    auto mt = std::filesystem::last_write_time(path, ec);
+    if (!ec)
+    {
+        if (FILE* f = fopen(path.c_str(), "rb")) { char b[65536]; size_t n; while ((n = fread(b, 1, sizeof(b), f)) > 0) json.append(b, n); fclose(f); }
+        fresh = std::chrono::file_clock::now() - mt < std::chrono::hours(24);
+    }
+    if (!fresh)
+    {
+        const std::string body = "{\"p_game\":\"" BO3_EXE_KIND "\",\"p_map\":\"" + map + "\",\"p_device\":\"" + DeviceKey() + "\",\"p_desc_size\":" + std::to_string(sizeof(PipelineDesc)) + "}";
+        HttpResponse rs = HttpRequest("POST", ConfigValue("supabase_url") + "/rest/v1/rpc/shader_list_get", CommunityHeaders(), body, 6000);
+        if (rs.status == 200 && !rs.body.empty())
+        {
+            json = rs.body;
+            std::filesystem::create_directories("shadercache", ec);
+            if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(json.data(), 1, json.size(), f); fclose(f); }
+        }
+        else if (json.empty()) { Log("renderer: community lists: no list for %s (%d)", map.c_str(), rs.status); return; }
+    }
+    std::vector<PipelineDesc> got;
+    std::vector<uint8_t> raw;
+    for (size_t p = 0; (p = json.find('"', p)) != std::string::npos;)
+    {
+        const size_t e = json.find('"', p + 1);
+        if (e == std::string::npos) break;
+        if (B64Decode(json.substr(p + 1, e - p - 1), raw) && raw.size() == sizeof(PipelineDesc)) { PipelineDesc d; memcpy(&d, raw.data(), sizeof(d)); got.push_back(d); }
+        p = e + 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s_cm.lock);
+        for (auto& d : got) s_cm.known.insert(B64Encode(reinterpret_cast<const uint8_t*>(&d), sizeof(d)));   // (already on the server: not sent back)
+        s_cm.incoming = std::move(got);
+    }
+    Log("renderer: community lists: %zu pipelines known for %s", s_cm.incoming.size(), map.c_str());
+    s_cm.incomingReady.store(true, std::memory_order_release);
+}
+
+// (command processor thread) the downloaded list becomes the map's table of variants per shader
+static void CommunityTake()
+{
+    if (!s_cm.incomingReady.exchange(false, std::memory_order_acq_rel)) return;
+    std::vector<PipelineDesc> v;
+    {
+        std::lock_guard<std::mutex> lock(s_cm.lock);
+        v.swap(s_cm.incoming);
+    }
+    s_cm.byShader.clear();
+    for (auto d : v)
+        if (PackAdjust(d)) { s_cm.byShader[d.vs].push_back(d); if (d.ps != d.vs) s_cm.byShader[d.ps].push_back(d); }
+}
+
+// A draw made a new pipeline: the other pipelines the community saw with the same shaders are built too, once both of their shaders are ready.
+static void CommunityRelated(const PipelineDesc& d)
+{
+    static bool busy = false;
+    if (busy || s_cm.byShader.empty() || s_pipeJobsPending.load() > 64) return;
+    busy = true;
+    int n = 0;
+    for (uint64_t h : { d.vs, d.ps })
+    {
+        auto it = s_cm.byShader.find(h);
+        if (it == s_cm.byShader.end()) continue;
+        for (const PipelineDesc& o : it->second)
+        {
+            if (n >= 16) break;
+            auto vs = r.shaders.find(o.vs), ps = r.shaders.find(o.ps);
+            if (vs == r.shaders.end() || ps == r.shaders.end() || !vs->second->ok() || !ps->second->ok()) continue;
+            if (r.pipelines.count(std::string(std::string_view(reinterpret_cast<const char*>(&o), sizeof(o))))) continue;
+            if (o.gs && !g_vk.hasGs && !(o.gs == 1 ? vs->second->rectModule : vs->second->quadModule)) continue;
+            GetPipeline(o);
+            n++;
+        }
+    }
+    busy = false;
+}
+
+}   // namespace
+
+static std::atomic<bool> s_prewarmDone{ false };   // the general pre-build of the mode's pipelines has finished (or has nothing to do)
+
+void PrewarmStep()
+{
+    static bool finished = false;
+    if (finished || !(PrewarmEnabled() || PreloadMode()) || !r.ready || r.swapCount < 30) return;
+    PipeListLoad();
+    if (PreloadMode())
+    {
+        static bool merged = false;
+        if (!merged)
+        {
+            merged = true;
+            ShaderPackLoad();
+            size_t added = 0;
+            for (auto d : [&] { std::vector<PipelineDesc> v; for (auto& pp : s_pack.pipes) { PipelineDesc a = pp.d; if (PackAdjust(a)) v.push_back(a); } return v; }())
+                if (s_pl.seen.insert(std::string((const char*)&d, sizeof(d))).second) { s_pl.list.push_back(d); added++; }
+            if (added) Log("renderer: shader preload: %zu pipelines of the base pack added to the list (%zu in all)", added, s_pl.list.size());
+        }
+    }
+    static size_t idx = 0;
+    static uint64_t lastDraws = 0;
+    static double avgDraws = 0;
+    static auto t0 = std::chrono::steady_clock::now();
+    avgDraws = avgDraws * 0.9 + double(r.drawCount - lastDraws) * 0.1;
+    lastDraws = r.drawCount;
+    if (idx == 0) t0 = std::chrono::steady_clock::now();
+    if (s_pl.list.empty()) { finished = true; s_prewarmDone.store(true); return; }
+    s_prewarmActive.store(true);
+    s_prewarmRemaining.store(int(s_pl.list.size() - std::min(idx, s_pl.list.size())));
+    const int cap = PreloadMode() ? 48 : (avgDraws < 250 ? 28 : 6);
+    static uint32_t started = 0, skippedMissing = 0;
+    int budget = PreloadMode() ? 8 : 3, scanned = 0;
+    if (s_pack.ok)   // (translations of the next entries are requested ahead: they run on the shader threads meanwhile)
+        for (size_t k = idx; k < s_pl.list.size() && k < idx + 96; k++) { EnsureShader(s_pl.list[k].vs); EnsureShader(s_pl.list[k].ps); }
+    while (budget > 0 && scanned++ < 64 && idx < s_pl.list.size() && s_pipeJobsPending.load() < cap)
+    {
+        const PipelineDesc d = s_pl.list[idx++];
+        if (r.pipelines.count(std::string(std::string_view((const char*)&d, sizeof(d))))) continue;   // (a draw asked for it first)
+        const int sv = EnsureShader(d.vs), sp = EnsureShader(d.ps);
+        if (sv == 2 || sp == 2) { idx--; break; }   // (still being translated: the next frame)
+        if (sv != 1 || sp != 1) { skippedMissing++; continue; }
+        if (r.shaders[d.vs]->t.memexports) MxPipelineKick(*r.shaders[d.vs]);
+        if (d.gs && !g_vk.hasGs && !(d.gs == 1 ? r.shaders[d.vs]->rectModule : r.shaders[d.vs]->quadModule)) { skippedMissing++; continue; }
+        GetPipeline(d);
+        started++;
+        budget--;
+    }
+    if (PreloadMode())
+    {
+        const double total = double(std::max<size_t>(s_pl.list.size(), 1));
+        const double frac = std::clamp((double(idx) - double(s_pipeJobsPending.load() + s_jobsPending.load())) / total, 0.0, 1.0);
+        char lb[64];
+        snprintf(lb, sizeof(lb), "PRECARGA DE SHADERS %d%%", int(frac * 100.0));
+        OverlayBannerSet(lb);
+    }
+    if (idx >= s_pl.list.size() && (!PreloadMode() || (s_pipeJobsPending.load() == 0 && s_jobsPending.load() == 0)))
+    {
+        finished = true;
+        s_prewarmDone.store(true);
+        if (PreloadMode()) OverlayBannerSet(nullptr);
+        s_prewarmActive.store(false);
+        s_prewarmRemaining.store(0);
+        Log("renderer: pipeline prewarm: %u pipelines queued from %zu in the list (%u skipped: shader not in the cache), %.1f s",
+            started, s_pl.list.size(), skippedMissing, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+}
+
+// ---- shader preload: the map that is being loaded (set by the stream thread when the game opens its zone) and the gate that holds the load
+static std::mutex s_plLock;
+static std::condition_variable s_plCv;
+static std::string s_plMap;                 // the map of the last request ("" = menus)
+static uint32_t s_plReq = 0;                // request counter
+static std::atomic<uint32_t> s_plDone{ 0 }; // last request whose preload finished
+static std::atomic<uint32_t> s_plProgress{ 0 };   // moves while the preload works (a stalled one is given up)
+
+// Called from the thread that opens the map's zone files: names the map (recording target of the per-map list) and, with the preload on,
+// holds the caller until that map's pipelines are built. "" = back in the menus.
+void RendererMapZone(const std::string& map)
+{
+    if (!ListRecording()) return;
+    uint32_t id;
+    std::string prev;
+    {
+        std::lock_guard<std::mutex> lock(s_plLock);
+        if (map == s_plMap) return;
+        prev = s_plMap;
+        s_plMap = map;
+        id = ++s_plReq;
+    }
+    CommunityFlush(prev);
+    CommunityFetch(map);
+    if (map.empty() || !PreloadMode()) { s_plDone.store(id); return; }
+    Log("renderer: shader preload: map %s", map.c_str());
+    auto last = std::chrono::steady_clock::now();
+    uint32_t lastProg = s_plProgress.load();
+    std::unique_lock<std::mutex> lock(s_plLock);
+    while (s_plDone.load() < id)
+    {
+        s_plCv.wait_for(lock, std::chrono::milliseconds(500));
+        const uint32_t p = s_plProgress.load();
+        const auto now = std::chrono::steady_clock::now();
+        if (p != lastProg) { lastProg = p; last = now; }
+        else if (now - last > std::chrono::seconds(120)) { LogWarn("renderer: shader preload of %s stalled, loading goes on", map.c_str()); break; }
+    }
+    OverlayBannerSet(nullptr);
+}
+
+// Command processor thread, once per frame: switches the per-map list when a new map was named and, with the preload on, builds the
+// map's pipelines (its list; the list of everything seen before when the map has none yet) a few per frame; the load is released
+// when they are all built.
+static void PreloadStep()
+{
+    if (!ListRecording() || !r.ready) return;
+    static uint32_t cur = 0;
+    static size_t idx = 0;
+    static std::vector<PipelineDesc> list;
+    static std::string curMap;
+    static auto t0 = std::chrono::steady_clock::now();
+    static uint32_t started = 0, missing = 0;
+    uint32_t req;
+    std::string map;
+    {
+        std::lock_guard<std::mutex> lock(s_plLock);
+        req = s_plReq;
+        map = s_plMap;
+    }
+    CommunityTake();
+    if (CommunityShare() && !curMap.empty() && std::chrono::steady_clock::now() - s_cm.lastFlush > std::chrono::seconds(150)) CommunityFlush(curMap);
+    if (req != cur)
+    {
+        cur = req;
+        curMap = map;
+        MapListOpen(map, req);
+        idx = 0; started = missing = 0;
+        t0 = std::chrono::steady_clock::now();
+        if (PreloadMode() && !map.empty())
+        {
+            list = s_ml.list;
+            ShaderPackLoad();
+            if (s_pack.ok)
+            {
+                std::unordered_set<std::string> have;
+                for (auto& d : list) have.insert(std::string((const char*)&d, sizeof(d)));
+                for (auto& pp : s_pack.pipes)
+                {
+                    if (pp.map >= s_pack.maps.size() || s_pack.maps[pp.map] != map) continue;
+                    PipelineDesc a = pp.d;
+                    if (PackAdjust(a) && have.insert(std::string((const char*)&a, sizeof(a))).second) list.push_back(a);
+                }
+            }
+            const bool own = !list.empty();
+            if (!own) { PipeListLoad(); list = s_pl.list; }
+            Log("renderer: shader preload: %zu pipelines to build for %s (%s)", list.size(), map.c_str(), own ? "its own list" : "no list of its own yet: everything seen before");
+        }
+        else list.clear();
+    }
+    if (s_plDone.load() >= cur) return;
+    int budget = 8, scanned = 0;
+    if (s_pack.ok)
+        for (size_t k = idx; k < list.size() && k < idx + 96; k++) { EnsureShader(list[k].vs); EnsureShader(list[k].ps); }
+    while (budget > 0 && scanned++ < 128 && idx < list.size() && s_pipeJobsPending.load() < 48)
+    {
+        const PipelineDesc d = list[idx++];
+        if (r.pipelines.count(std::string(std::string_view((const char*)&d, sizeof(d))))) continue;
+        const int sv = EnsureShader(d.vs), sp = EnsureShader(d.ps);
+        if (sv == 2 || sp == 2) { idx--; break; }
+        if (sv != 1 || sp != 1) { missing++; continue; }
+        if (r.shaders[d.vs]->t.memexports) MxPipelineKick(*r.shaders[d.vs]);
+        if (d.gs && !g_vk.hasGs && !(d.gs == 1 ? r.shaders[d.vs]->rectModule : r.shaders[d.vs]->quadModule)) { missing++; continue; }
+        GetPipeline(d);
+        started++;
+        budget--;
+    }
+    const int pend = s_jobsPending.load() + s_pipeJobsPending.load();
+    s_prewarmActive.store(true);   // (the extra builders work while the load is held)
+    s_plProgress.fetch_add(1);
+    const double total = double(std::max<size_t>(list.size(), 1));
+    const double frac = std::clamp((double(idx) - double(pend)) / total, 0.0, 1.0);
+    char lb[64];
+    snprintf(lb, sizeof(lb), "PRECARGA DE SHADERS %d%%", int(frac * 100.0));
+    if (s_prewarmDone.load()) OverlayBannerSet(lb);   // (until then the general pre-build of the mode owns the banner)
+    if (idx >= list.size() && pend == 0 && s_prewarmDone.load())
+    {
+        Log("renderer: shader preload of %s done: %u pipelines built (%u skipped: shader not in the cache), %.1f s", curMap.c_str(), started, missing,
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        OverlayBannerSet(nullptr);
+        s_prewarmActive.store(false);
+        s_plDone.store(cur);
+        s_plCv.notify_all();
+    }
 }
 
 // A clear quad as vkCmdClearAttachments (see RendererDraw); false = draw it normally.
@@ -1881,7 +2811,9 @@ static bool FastClear(VkCommandBuffer cmd, HostRT* const colors[4], HostRT* dept
         a.colorAttachment = i;
         for (int k = 0; k < 4; k++) a.clearValue.color.float32[k] = v[0][3 + k];
     }
-    static const int depthMode = getenv("BO3_FAST_CLEAR_DEPTH") ? atoi(getenv("BO3_FAST_CLEAR_DEPTH")) : 0;   // (tests)
+    // (Intel: a colour + D24S8 clear drawn as a triangle crashes the Windows driver (igvk64 31.0.101.2111, UHD 600) on the way from the
+    // game to the end screen / menus, every time; clearing it with vkCmdClearAttachments does not)
+    static const int depthMode = getenv("BO3_FAST_CLEAR_DEPTH") ? atoi(getenv("BO3_FAST_CLEAR_DEPTH")) : g_vk.props.vendorID == 0x8086 ? 1 : 0;
     // depth: drawn (partial depth clears left lost tiles on RADV) - unless the clear becomes the load op of
     // a pass that has not begun (a whole-area clear, checked below)
     static const bool foldDepth = !getenv("BO3_NO_DEPTH_FOLD");
@@ -1942,6 +2874,75 @@ static bool FastClear(VkCommandBuffer cmd, HostRT* const colors[4], HostRT* dept
     return true;
 }
 
+// Index data copies (guest big-endian -> host): 8 bytes per step, no aliasing (the plain loops cost ~6% of the recorder thread)
+static inline void CopyBswap16(uint16_t* __restrict d, const uint16_t* __restrict s, uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+    {
+        uint64_t x;
+        memcpy(&x, s + i, 8);
+        x = ((x & 0x00FF00FF00FF00FFull) << 8) | ((x >> 8) & 0x00FF00FF00FF00FFull);
+        memcpy(d + i, &x, 8);
+    }
+    for (; i < n; i++) d[i] = __builtin_bswap16(s[i]);
+}
+static inline void CopyBswap32(uint32_t* __restrict d, const uint32_t* __restrict s, uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + 2 <= n; i += 2)
+    {
+        uint64_t x;
+        memcpy(&x, s + i, 8);
+        x = __builtin_bswap64(x);
+        x = (x >> 32) | (x << 32);
+        memcpy(d + i, &x, 8);
+    }
+    for (; i < n; i++) d[i] = __builtin_bswap32(s[i]);
+}
+
+struct Breadcrumb
+{
+    uint64_t frame;
+    uint32_t draw;
+    uint64_t vs, ps;
+    uint32_t count, prim, msaa, colorFmt, colorPitch, depthFmt, blend0, colorMask, memexports;
+    bool fresh;
+};
+static constexpr uint32_t kCrumbs = 512;
+static Breadcrumb s_crumbs[kCrumbs];
+static std::atomic<uint32_t> s_crumbN{ 0 };
+
+// A lost device (Adreno/Turnip hang): the newest draws, runs of the same setup folded, "NEW" marks the first
+// use of a shader pair / target setup - the usual culprit. In the log tail the error reports upload.
+void RendererDumpBreadcrumbs()
+{
+    uint32_t n = s_crumbN.load();
+    if (!n) return;
+    uint32_t from = n > kCrumbs ? n - kCrumbs : 0;
+    LogError("gpu: device lost - recent draws (frame, draw#, vs, ps, prim, n, msaa, color fmt/pitch, depth fmt, blend0, mask, memexport) NEW = first use");
+    uint32_t shown = 0;
+    // newest 60 distinct runs, printed oldest first
+    std::vector<std::pair<Breadcrumb, uint32_t>> runs;
+    for (uint32_t i = n; i > from && runs.size() < 60; i--)
+    {
+        const Breadcrumb& b = s_crumbs[(i - 1) % kCrumbs];
+        if (!runs.empty() && runs.back().first.vs == b.vs && runs.back().first.ps == b.ps && runs.back().first.colorFmt == b.colorFmt && runs.back().first.depthFmt == b.depthFmt)
+        {
+            runs.back().second++;
+            runs.back().first.fresh |= b.fresh;
+            runs.back().first.draw = b.draw;
+        }
+        else runs.push_back({ b, 1 });
+    }
+    for (size_t i = runs.size(); i-- > 0 && shown < 60; shown++)
+    {
+        auto& [b, c] = runs[i];
+        LogError("gpu:  f%llu #%u x%u %s vs %08llx ps %08llx p%u n%u m%u c%u/%u d%u bl%08X k%X x%u", (unsigned long long)b.frame, b.draw, c, b.fresh ? "NEW" : "   ",
+                 (unsigned long long)(b.vs & 0xFFFFFFFF), (unsigned long long)(b.ps & 0xFFFFFFFF), b.prim, b.count, b.msaa, b.colorFmt, b.colorPitch, b.depthFmt, b.blend0 & 0xFFFFFF, b.colorMask & 15, b.memexports);
+    }
+}
+
 void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bool indexed)
 {
     if (!r.ready) return;
@@ -1971,8 +2972,53 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
         r.skip[2]++;
         return;
     }
+    // "<hash>=<hash>": draws with the first pixel shader use the second. Default: the masked-quad shader of the map images /
+    // the Zombies title (its soft-edge mask reads the atlas UVs and dims the whole image) draws as plain text/quad.
+    // BO3_PS_ALIAS=none turns it off.
+    // (iOS only by default: that shader is the UI's text / glyph-atlas shader everywhere - a plain-quad replacement broke the titles and
+    // labels on the other platforms; BO3_PS_ALIAS=<hash>=<hash> forces it anywhere)
+    if (static const char* al = [] {
+            const char* e = getenv("BO3_PS_ALIAS");
+            if (e) return strcmp(e, "none") ? e : (const char*)nullptr;
+#ifdef __APPLE__
+            return "ae9078e3e7bcfcd4=f7cfb05d968b9513";
+#else
+            return "ae9078e3e7bcfcd4=f7cfb05d968b9513";   // (only its alpha-blended draws off Apple: see below)
+#endif
+        }(); al)
+    {
+        static uint64_t from = strtoull(al, nullptr, 16), to = strchr(al, '=') ? strtoull(strchr(al, '=') + 1, nullptr, 16) : 0;
+#ifdef __APPLE__
+        const bool blendOk = true;
+#else
+        // the dark band behind the Zombies title / map images is that shader's plain alpha-blended draw (blend 0x07060706); its
+        // additive draws (0x01060106) are the glyphs and must keep their own shader
+        static const bool anyBlend = getenv("BO3_PS_ALIAS") != nullptr;
+        const bool blendOk = anyBlend || GpuReg(kBlendRegs[0]) == 0x07060706u;
+#endif
+        if (r.curPS == from && to && blendOk) r.curPS = to;
+    }
     ShaderEntry* vs = GetShader(r.curVS);
     ShaderEntry* ps = GetShader(r.curPS);
+    if (!vs || !ps)
+    {
+        // A draw that may only write memory (memexport: skinning of the characters, video decoding) - colour writes off, no depth / stencil test -
+        // is never skipped for a shader that is still being translated: the vertices it exports feed the next draws, and a skipped one leaves
+        // the zombies' vertices stale ("exploded") until the next frame that exports them. Like the memexport pipeline wait below.
+        auto dc0 = Reg<reg::RB_DEPTHCONTROL>();
+        const bool mayExport = (GpuReg(XE_GPU_REG_RB_COLOR_MASK) & 0xFFFF) == 0 && !dc0.z_enable && !dc0.stencil_enable;
+        auto failed = [&](uint64_t h) { auto it = r.shaders.find(h); return it == r.shaders.end() || it->second->state.load() == 2; };
+        if (mayExport && !failed(r.curVS) && !failed(r.curPS))
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            while ((!vs || !ps) && std::chrono::steady_clock::now() - t0 < MemexportWaitCap() && !failed(r.curVS) && !failed(r.curPS))
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                vs = GetShader(r.curVS);
+                ps = GetShader(r.curPS);
+            }
+        }
+    }
     if (!vs || !ps) { r.skip[3]++; return; }
 
     auto surface = Reg<reg::RB_SURFACE_INFO>();
@@ -1985,6 +3031,7 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     float ssx, ssy;   // guest pixel -> host sample grid
     HostGrid(msaa, surface.surface_pitch, ssx, ssy);
     const float surfScale = SurfaceScale(surface.surface_pitch, msaa);
+    const float shr = SceneShare(surface.surface_pitch);   // (1 except for the 3D scene's surfaces while the scene is drawn smaller)
     const uint32_t msx = msaa == 2 ? 2 : 1, msy = MsaaRows(msaa);   // host pixels per scaled pixel (MSAA samples)
     uint32_t pitch = uint32_t(R(float(surface.surface_pitch) * ssx));
     if (!pitch) { r.skip[4]++; return; }
@@ -2038,6 +3085,23 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
         }
         pd.depth = depth->img.format;
     }
+    // EDRAM aliasing, depth -> colour: a depth write over the EDRAM tiles of a colour target wipes that target (the hardware has one memory for
+    // both). BO3's UI text cache (a colour target at base 1164) is cleared exactly like that - a depth-only clear quad over its tiles - and
+    // its text is drawn over the zeros; with separate images the old text and widgets of the previous screen stayed (the garbled GobbleGum
+    // menu: "IES" of the ZOMBIES title, orange rings). BO3_NO_ALIAS_CLEAR=1 turns it off.
+    if (static const bool noAliasClear = getenv("BO3_NO_ALIAS_CLEAR") != nullptr; !noAliasClear && depth && !pd.colorCount && depthCtl.z_write_enable && uint32_t(depthCtl.zfunc) == 7)
+    {
+        for (auto& [key, ct] : r.rts)
+        {
+            if (ct.depth || ct.base != depth->base || !ct.img.image) continue;
+            EndPass(8);
+            VkClearValue zero{};
+            VkClearRect cr{ { { 0, 0 }, { ct.img.width, ct.img.height } }, 0, 1 };
+            ClearRect(ct, cr, zero);
+            static int logged = 0;
+            if (logged++ < 4) Log("renderer: depth write over the tiles of colour target base %u: the colour target is cleared", ct.base);
+        }
+    }
     static const bool noMemexport = getenv("BO3_NO_MEMEXPORT") != nullptr;   // diagnostics
     if (!pd.colorCount && !depth && vs->t.memexports && !noMemexport)
         pd.discard = 1;   // the vertex shader only writes memory
@@ -2047,6 +3111,53 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
             LogWarn("renderer: draw without targets: mode %u colorMask 0x%04X psExports 0x%X depthctl 0x%08X colorinfo0 0x%08X prim %u count %u",
                     uint32_t(mode), colorMask, ps->t.colorExports, depthCtl.value, GpuReg(XE_GPU_REG_RB_COLOR_INFO), uint32_t(di.prim_type), count);
         return;
+    }
+    // shadow maps (square, depth only): with shadows off their draws are not issued at all - the draw count, not the
+    // vertex count, is what limits phone GPUs (about 3 us per draw on an Adreno 618)
+    if (static const bool dbgDepthOnly = getenv("BO3_DBG_DEPTHONLY") != nullptr; dbgDepthOnly && !pd.colorCount && depth)
+    {
+        static std::set<std::pair<uint32_t, uint32_t>> seen;
+        if (seen.insert({ depth->pitch, depth->height }).second) Log("depth-only draw target: pitch %u height %u format %u", depth->pitch, depth->height, depth->format);
+    }
+    // Shadows "off" (option value 2): their draws are not issued - about 12 of the 40 passes of a frame and the vertices of every caster again
+    static const bool envSkipShadow = getenv("BO3_SKIP_SHADOW_DRAWS") != nullptr;
+    if (const bool skipShadowDraws = g_shadowQuality == 2 || envSkipShadow; skipShadowDraws && !pd.colorCount && depth && !pd.discard)
+    {
+        auto tl = Reg<reg::PA_SC_WINDOW_SCISSOR_TL>(); auto br = Reg<reg::PA_SC_WINDOW_SCISSOR_BR>();
+        int w = int(br.br_x) - int(tl.tl_x), h = int(br.br_y) - int(tl.tl_y);
+        if (w >= 128 && w == h) { r.skip[10]++; return; }
+    }
+    // Effects "low" (BO3_EFFECTS=1): the blended draws that do not write depth (particles, smoke, glass, fog sheets) of a scene pass
+    // are not issued - on a small GPU they are a big share of the draw count. Targets under 100 px (blits) and passes without depth stay.
+    if (static const bool lowFx = getenv("BO3_EFFECTS") && atoi(getenv("BO3_EFFECTS")) == 1; lowFx && pd.colorCount && depth && !pd.discard && !depthCtl.z_write_enable)
+    {
+        reg::RB_BLENDCONTROL bc; bc.value = GpuReg(kBlendRegs[0]);
+        bool opaqueB = bc.color_srcblend == xenos::BlendFactor::kOne && bc.color_destblend == xenos::BlendFactor::kZero;
+        if (!opaqueB && count < 6000) { r.skip[11]++; return; }
+    }
+    // BO3_SKIP_RANGE_FILE=<path>: the same, with the range read again from that file every 15 frames ("lo-hi", e.g. to bisect which
+    // draws make something on screen: write a range, look at the picture, narrow it)
+    static const bool skipRangeOn = getenv("BO3_SKIP_RANGE") || getenv("BO3_SKIP_RANGE_FILE");   // (looked up once: the per-draw getenv was 5 % of the command thread)
+    if (static const char* sr = getenv("BO3_SKIP_RANGE"); skipRangeOn)   // "from-to[,swapAfter]": skips the draws with that per-frame index
+    {
+        static uint64_t sw = ~0ull; static uint32_t idx = 0, lo = 0, hi = 0; static uint64_t after = 0;
+        static bool init = false;
+        if (!init) { init = true; unsigned a1 = 0, b1 = 0, c1 = 0; if (sr) sscanf(sr, "%u-%u,%u", &a1, &b1, &c1); lo = a1; hi = b1; after = c1; }
+        if (static const char* srf = getenv("BO3_SKIP_RANGE_FILE"); srf && r.swapCount % 15 == 0 && r.swapCount != sw)
+            if (FILE* rf = fopen(srf, "r")) { unsigned a1 = 0, b1 = 0; if (fscanf(rf, "%u-%u", &a1, &b1) == 2 && (lo != a1 || hi != b1)) { lo = a1; hi = b1; Log("skiprange: now draws %u-%u", lo, hi); } fclose(rf); }
+        if (sw != r.swapCount) { if (after && r.swapCount % 600 == 0 && sw != ~0ull) Log("skiprange: %u draws in the last frame", idx); sw = r.swapCount; idx = 0; }
+        uint32_t i = idx++;
+        if (r.swapCount >= after && i >= lo && i < hi && !pd.discard) { r.skip[10]++; return; }
+    }
+    if (static const char* skipPs = getenv("BO3_SKIP_PS"); skipPs && !pd.discard)
+    {
+        char h[20]; snprintf(h, sizeof(h), "%016llx", (unsigned long long)r.curPS);
+        if (strstr(skipPs, h)) { r.skip[10]++; return; }
+    }
+    if (static const char* skipVs = getenv("BO3_SKIP_VS"); skipVs && !pd.discard)
+    {
+        char h[20]; snprintf(h, sizeof(h), "%016llx", (unsigned long long)r.curVS);
+        if (strstr(skipVs, h)) { r.skip[10]++; return; }
     }
     if (!g_vk.hasEds)
     {
@@ -2069,7 +3180,7 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
         // a draw that writes memory (memexport: BO3's video decoding, skinning) is never skipped -
         // its results feed later frames (a skipped one corrupts the video until its next key frame)
         auto t0 = std::chrono::steady_clock::now();
-        while (!pipe && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+        while (!pipe && std::chrono::steady_clock::now() - t0 < MemexportWaitCap())
         {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
             pipe = GetPipeline(pd);
@@ -2088,6 +3199,70 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     VkDescriptorSet set1 = TextureCacheBuildSet(cmd, f.descPool, vs->t, ps->t, [] { EndPass(3); });
     if (TimingMode() >= 2 && !r.inPass) TimingMarkRaw("texture setup (uploads, untiling, transitions)");
     if (!set1) { r.skip[7]++; return; }
+
+    // memexport hazards (see s_mxPend): end the pass before a draw that reads / overwrites exported data, or
+    // that exports over data this pass has read
+    static const bool mxEager = getenv("BO3_MX_DEFER") == nullptr;   // (off: measured no gain - the draw after an export almost always reads it)
+    static const bool noMxEnv = getenv("BO3_NO_MEMEXPORT") != nullptr;
+    const bool mxCompute = vs->t.memexports && (g_vk.storeFlags & 1) && vs->mxModule && !noMxEnv;
+    const bool idx32 = di.index_size == xenos::IndexFormat::kInt32;
+    MxRange mxEx[8];
+    int mxExN = 0;
+    bool mxExUnknown = false;
+    if (!mxCompute && !mxEager && (s_mxPending || r.memexportDraws || vs->t.memexports))
+    {
+        MxRange rd[14];
+        int rdN = 0;
+        bool rdOver = false;
+        auto addRd = [&](uint32_t lo, uint32_t hi) { if (rdN < 14) rd[rdN++] = { lo, hi }; else rdOver = true; };
+        auto fetches = [&](const TranslatedShader& t) {
+            for (uint32_t k = 0; k < t.vfUsedCount; k++)
+            {
+                const uint32_t p = t.vfUsed[k];
+                uint32_t d0 = GpuReg(0x4800 + 2 * p), d1 = GpuReg(0x4800 + 2 * p + 1);
+                if ((d0 & 3u) != 3u) continue;
+                uint32_t base = (d0 & ~3u) & 0x1FFFFFFFu;
+                addRd(base, base + ((d1 >> 2) & 0xFFFFFFu) * 4);
+            }
+            for (uint32_t tx = 0; tx < 32; tx++)
+                if (t.texturesUsed & (1u << tx)) { uint32_t b = (GpuReg(0x4800 + tx * 6 + 1) & ~0xFFFu) & 0x1FFFFFFFu; addRd(b, b + (1u << 20)); }
+        };
+        fetches(vs->t);
+        fetches(ps->t);
+        if (indexed) addRd(indexBase & 0x1FFFFFFFu, (indexBase & 0x1FFFFFFFu) + count * (idx32 ? 4u : 2u));
+        if (vs->t.memexports || ps->t.memexports)
+        {
+            auto streams = [&](const TranslatedShader& t, uint32_t constBase) {
+                for (uint32_t k = 0; k < t.memexportConstCount; k++)
+                {
+                    uint32_t reg = 0x4000 + (constBase + t.memexportConsts[k]) * 4;
+                    uint32_t d0 = GpuReg(reg), d1 = GpuReg(reg + 1), d3 = GpuReg(reg + 3);
+                    if ((d0 >> 30) != 1 || d1 != 0x4B000000u) continue;
+                    uint32_t base = (d0 & 0x3FFFFFFFu) << 2;
+                    if (mxExN < 8) mxEx[mxExN++] = { base, base + (d3 & 0x7FFFFFu) * 16 }; else mxExUnknown = true;
+                }
+            };
+            streams(vs->t, 0);
+            streams(ps->t, 256);
+            if (!mxExN) mxExUnknown = true;
+        }
+        bool need = mxExUnknown;
+        if (s_mxPending)
+        {
+            if (rdOver) need = true;
+            for (int i = 0; i < rdN && !need; i++) need = MxHit(s_mxPend, s_mxPendN, rd[i].lo, rd[i].hi);
+            for (int i = 0; i < mxExN && !need; i++) need = MxHit(s_mxPend, s_mxPendN, mxEx[i].lo, mxEx[i].hi);
+        }
+        if (!need && mxExN)
+        {
+            if (s_mxReadOverflow) need = true;
+            for (int i = 0; i < mxExN && !need; i++) need = MxHit(s_mxReads, s_mxReadN, mxEx[i].lo, mxEx[i].hi);
+        }
+        if (need) EndPass(6);
+        // this draw's reads, for the exports that follow in this pass
+        for (int i = 0; i < rdN; i++) { if (s_mxReadN < 64) s_mxReads[s_mxReadN++] = rd[i]; else s_mxReadOverflow = true; }
+        if (rdOver) s_mxReadOverflow = true;
+    }
 
     VkImage wantColor[4] = {};
     for (uint32_t i = 0; i < 4; i++) wantColor[i] = colors[i] ? colors[i]->img.image : VK_NULL_HANDLE;
@@ -2193,7 +3368,6 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     // meshes reuse each vertex ~2-3 times). The vertex shader's own index fetch from guest
     // memory remains for geometry-shader primitives and when the ring is full.
     int64_t hostFirstIndex = -1;
-    const bool idx32 = di.index_size == xenos::IndexFormat::kInt32;
     // Default on Android only: there the GPU is the limit; desktops are bound by this (CP)
     // thread, which the copy slows down (185 -> 165 fps measured). BO3_HOST_INDEX=1 / BO3_GUEST_INDEX=1.
 #ifdef __ANDROID__
@@ -2201,31 +3375,28 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
 #else
     static const bool hostIndex = getenv("BO3_HOST_INDEX") != nullptr;
 #endif
-    if (indexed && gs == 0 && hostIndex)
+    // (memexport as a compute shader reads the guest indices itself: no host index buffer)
+    VkBuffer hostIndexBuf = VK_NULL_HANDLE;   // the buffer hostFirstIndex points into
+    if (indexed && gs == 0 && hostIndex && !mxCompute)
     {
         Frame& fr = Cur();
         const uint32_t isz = idx32 ? 4u : 2u, e = indexSize >> 30;
-        uint32_t off0 = (fr.indexOffset + 3u) & ~3u;
-        if (fr.indexRing.mapped && off0 + count * isz <= kIndexRingSize)
-        {
-            const uint32_t phys = indexBase & 0x1FFFFFFF;
-            const uint8_t* src = g_base + 0xA0000000ull;
-            auto swapE = [](uint32_t v, uint32_t en) {
-                if (en == 1) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
-                if (en == 2) return __builtin_bswap32(v);
-                if (en == 3) return (v << 16) | (v >> 16);
-                return v;
-            };
-            auto word = [&](uint32_t byteAddr) { uint32_t w; memcpy(&w, src + ((byteAddr & ~3u) & 0x1FFFFFFFu), 4); return swapE(w, e); };
-            uint8_t* dst = (uint8_t*)fr.indexRing.mapped + off0;
+        const uint32_t phys = indexBase & 0x1FFFFFFF;
+        const uint8_t* src = g_base + 0xA0000000ull;
+        auto swapE = [](uint32_t v, uint32_t en) {
+            if (en == 1) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+            if (en == 2) return __builtin_bswap32(v);
+            if (en == 3) return (v << 16) | (v >> 16);
+            return v;
+        };
+        auto word = [&](uint32_t byteAddr) { uint32_t w; memcpy(&w, src + ((byteAddr & ~3u) & 0x1FFFFFFFu), 4); return swapE(w, e); };
+        // the conversion of this draw's indices into dst (count entries)
+        auto convert = [&](uint8_t* dst) {
             if (idx32)
             {
                 uint32_t* d = (uint32_t*)dst;
                 if (e == 2 && !(phys & 3))
-                {
-                    const uint32_t* sp = (const uint32_t*)(src + phys);
-                    for (uint32_t i = 0; i < count; i++) d[i] = __builtin_bswap32(sp[i]);
-                }
+                    CopyBswap32(d, (const uint32_t*)(src + phys), count);
                 else
                     for (uint32_t i = 0; i < count; i++) d[i] = word(phys + i * 4);
             }
@@ -2233,10 +3404,7 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
             {
                 uint16_t* d = (uint16_t*)dst;
                 if (e == 1 && !(phys & 1))
-                {
-                    const uint16_t* sp = (const uint16_t*)(src + phys);   // 8-in-16: plain 16-bit byte swap
-                    for (uint32_t i = 0; i < count; i++) d[i] = __builtin_bswap16(sp[i]);
-                }
+                    CopyBswap16(d, (const uint16_t*)(src + phys), count);   // 8-in-16: plain 16-bit byte swap
                 else
                     for (uint32_t i = 0; i < count; i++)
                     {
@@ -2244,8 +3412,73 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
                         d[i] = uint16_t((a & 2u) ? (w >> 16) : (w & 0xFFFFu));
                     }
             }
-            fr.indexOffset = off0 + count * isz;
-            hostFirstIndex = off0 / isz;
+        };
+        static const bool noIdxCache = getenv("BO3_NO_INDEX_CACHE") != nullptr;
+        const uint32_t bytes = count * isz;
+        bool done = false;
+        if (!noIdxCache && bytes <= kIdxSlabSize / 4)
+        {
+            if (!s_idxSlab[0].buf.mapped)
+                for (auto& sl : s_idxSlab) sl.buf = VkCreateBuffer(kIdxSlabSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true);
+            IdxSlab* sl = &s_idxSlab[s_idxCur];
+            const uint64_t key = uint64_t(phys) | (uint64_t(count) << 29) | (uint64_t(idx32) << 53) | (uint64_t(e) << 54) | (1ull << 62);   // (never 0)
+            IdxEntry* ent = sl->Find(key);
+            if (ent && WatchCheckAndArm(phys, bytes, ent->stamp))
+            {
+                hostFirstIndex = ent->offset / isz;   // unchanged since converted: nothing to copy
+                hostIndexBuf = sl->buf.buffer;
+                sl->lastUse = r.swapCount;
+                s_idxHits++;
+                done = true;
+            }
+            else
+            {
+                uint32_t off0 = (sl->head + 3u) & ~3u;
+                if (off0 + bytes > kIdxSlabSize || (!ent && sl->Full()))
+                {
+                    // retire this slab for the other, if that one has been idle long enough
+                    IdxSlab& other = s_idxSlab[1 - s_idxCur];
+                    if (r.swapCount > other.lastUse + 4)
+                    {
+                        s_idxCur = 1 - s_idxCur;
+                        other.Reset();
+                        sl = &other;
+                        ent = nullptr;
+                        off0 = 0;
+                    }
+                    else off0 = UINT32_MAX;   // (no room: this draw takes the frame ring)
+                }
+                if (off0 != UINT32_MAX)
+                {
+                    if (!ent) { ent = sl->Insert(key); ent->stamp = 0; }
+                    WatchCheckAndArm(phys, bytes, ent->stamp);   // (armed before the copy reads: later writes are noticed)
+                    convert((uint8_t*)sl->buf.mapped + off0);
+                    ent->offset = off0;
+                    sl->head = off0 + bytes;
+                    sl->lastUse = r.swapCount;
+                    hostFirstIndex = off0 / isz;
+                    hostIndexBuf = sl->buf.buffer;
+                    s_idxMisses++;
+                    done = true;
+                }
+                else
+                {
+                    s_idxFallbacks++;
+                    // (a stale entry's stamp may have moved on without a new conversion: make it never match)
+                    if (ent) ent->stamp = 0;
+                }
+            }
+        }
+        if (!done)
+        {
+            uint32_t off0 = (fr.indexOffset + 3u) & ~3u;
+            if (fr.indexRing.mapped && off0 + bytes <= kIndexRingSize)
+            {
+                convert((uint8_t*)fr.indexRing.mapped + off0);
+                fr.indexOffset = off0 + bytes;
+                hostFirstIndex = off0 / isz;
+                hostIndexBuf = fr.indexRing.buffer;
+            }
         }
     }
     vdc.drawInfo[0] = 0;   // (index base: vkCmdDraw firstInstance)
@@ -2258,7 +3491,7 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     pdc.psInfo[0] = prog.param_gen ? misc.param_gen_pos : 0xFF;
     pdc.psInfo[1] = cc.alpha_test_enable ? (8u | uint32_t(cc.alpha_func)) : 0u;
     pdc.psInfo[2] = GpuReg(XE_GPU_REG_RB_ALPHA_REF);
-    pdc.psInfo[3] = msx | (msy << 4) | (uint32_t(R(surfScale * 60)) << 8);   // (scale x 60 in bits 8..15)   // MSAA sample grid + resolution scale (param_gen position is in guest pixels)
+    pdc.psInfo[3] = msx | (msy << 4) | (uint32_t(R(surfScale * shr * 60)) << 8);   // (scale x 60 in bits 8..15)   // MSAA sample grid + resolution scale (param_gen position is in guest pixels)
     memcpy(vdc.psInfo, pdc.psInfo, 16);
     memcpy(pdc.drawInfo, vdc.drawInfo, 16);
     // Constant blocks: refresh only the 16-register chunks the CP changed (all of them when a
@@ -2352,21 +3585,31 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     DynState cur;   // (every field is assigned below)
     cur.pipe = pipe;
     cur.vrs = 0;
-    if (cur.pipe != last.pipe) r.stateChanges[0]++, vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    if (cur.pipe != last.pipe)
     {
+        r.stateChanges[0]++, vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        // Some Mali drivers (r41p0 on a Mali-G57) do not keep the dynamic state (depth / stencil tests, culling, viewport...) across a pipeline
+        // bind, and a map was not drawn: on Mali everything is set again after each bind (BO3_STATE_AFTER_BIND=0|1 forces it either way)
+        static const bool reapply = getenv("BO3_STATE_AFTER_BIND") ? atoi(getenv("BO3_STATE_AFTER_BIND")) != 0 : g_vk.props.vendorID == 0x13B5;
+        if (reapply) memset(&last, 0xFF, sizeof(last));
+    }
+    {
+        if (g_constRing) { vdc.drawInfo[0] = vOff / 16; pdc.drawInfo[0] = pOff / 16; }
         cur.pcs[0] = vdc; cur.pcs[1] = pdc;
         if (g_frameLog) Log("frame:   push ndcScale %g %g ndcOffset %g %g psInfo %u %u %u %u", cur.pcs[0].ndcScale[0], cur.pcs[0].ndcScale[1], cur.pcs[0].ndcOffset[0], cur.pcs[0].ndcOffset[1], cur.pcs[1].psInfo[0], cur.pcs[1].psInfo[1], cur.pcs[1].psInfo[2], cur.pcs[1].psInfo[3]);
         if (!FastEq(cur.pcs, last.pcs, sizeof(cur.pcs)) || cur.pipe != last.pipe)
             r.stateChanges[1]++, vkCmdPushConstants(cmd, r.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(cur.pcs), cur.pcs);
     }
-    cur.set0 = f.set0; cur.dyn[0] = vOff; cur.dyn[1] = pOff; cur.set1 = set1;
-    if (cur.set0 != last.set0 || cur.dyn[0] != last.dyn[0] || cur.dyn[1] != last.dyn[1])
-        r.stateChanges[2]++, vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipelineLayout, 0, 1, &f.set0, 2, cur.dyn);
-    if (cur.set1 != last.set1 || cur.set0 != last.set0)
+    cur.set0 = f.set0; cur.dyn[0] = g_constRing ? 0 : vOff; cur.dyn[1] = g_constRing ? 0 : pOff; cur.set1 = set1;
+    static const bool dbgNoDyn = getenv("BO3_DBG_NO_DYNBIND") != nullptr;   // (diagnostics: constants descriptor offsets bound once per pass - what the per-draw rebinding costs)
+    if (cur.set0 != last.set0 || ((cur.dyn[0] != last.dyn[0] || cur.dyn[1] != last.dyn[1]) && !(dbgNoDyn && g_ab && !vs->t.memexports && !ps->t.memexports)))
+        r.stateChanges[2]++, vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipelineLayout, 0, 1, &f.set0, g_constRing == 2 ? 0 : 2, cur.dyn);
+    static const bool dbgNoSet1 = getenv("BO3_DBG_NO_SET1") != nullptr;   // (diagnostics, with BO3_DBG_TINY_COUNT: texture set rebinding cost)
+    if ((cur.set1 != last.set1 && !(dbgNoSet1 && g_ab)) || cur.set0 != last.set0)
         r.stateChanges[3]++, vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipelineLayout, 1, 1, &set1, 0, nullptr);
 
-    cur.vp = { 0, 0, W, H, 0.0f, 1.0f };
+    cur.vp = { 0, 0, shr < 1.0f ? std::floor(W * shr) : W, shr < 1.0f ? std::floor(H * shr) : H, 0.0f, 1.0f };
     if (memcmp(&cur.vp, &last.vp, sizeof(cur.vp))) r.stateChanges[4]++, vkCmdSetViewport(cmd, 0, 1, &cur.vp);
     auto stl = Reg<reg::PA_SC_WINDOW_SCISSOR_TL>();
     auto sbr = Reg<reg::PA_SC_WINDOW_SCISSOR_BR>();
@@ -2377,10 +3620,14 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
         sx0 += wo.window_x_offset; sx1 += wo.window_x_offset; sy0 += wo.window_y_offset; sy1 += wo.window_y_offset;
     }
     sx0 = R(sx0 * ssx); sx1 = R(sx1 * ssx); sy0 = R(sy0 * ssy); sy1 = R(sy1 * ssy);
-    sx0 = std::clamp(sx0, 0, int(W)); sx1 = std::clamp(sx1, 0, int(W));
-    sy0 = std::clamp(sy0, 0, int(H)); sy1 = std::clamp(sy1, 0, int(H));
+    if (shr < 1.0f) { sx0 = int(std::floor(sx0 * shr)); sx1 = int(std::ceil(sx1 * shr)); sy0 = int(std::floor(sy0 * shr)); sy1 = int(std::ceil(sy1 * shr)); }
+    const int limW = shr < 1.0f ? int(cur.vp.width) : int(W), limH = shr < 1.0f ? int(cur.vp.height) : int(H);
+    sx0 = std::clamp(sx0, 0, limW); sx1 = std::clamp(sx1, 0, limW);
+    sy0 = std::clamp(sy0, 0, limH); sy1 = std::clamp(sy1, 0, limH);
     if (sx1 <= sx0 || sy1 <= sy0) { r.skip[9]++; last = cur; last.sc = { { -1, -1 }, { 0, 0 } }; memset(&last.bc, 0xFF, sizeof(DynState) - offsetof(DynState, bc)); return; }
     cur.sc = { { sx0, sy0 }, { uint32_t(sx1 - sx0), uint32_t(sy1 - sy0) } };
+    static const bool tinyScissor = getenv("BO3_DBG_TINY_SCISSOR") != nullptr;   // (diagnostics: no pixel work - what the vertices and passes cost alone)
+    if (tinyScissor) cur.sc = { { 0, 0 }, { 1, 1 } };
     // diagnostics: 1x1 scissor on big targets - vertex work stays, pixel work goes (cost split)
     if (static const bool tiny = getenv("BO3_DBG_TINY_SCISSOR") != nullptr; tiny && W >= 256) cur.sc.extent = { 1, 1 };
     if (memcmp(&cur.sc, &last.sc, sizeof(cur.sc))) r.stateChanges[5]++, vkCmdSetScissor(cmd, 0, 1, &cur.sc);
@@ -2472,9 +3719,9 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
             if (minIdx > maxIdx) minIdx = maxIdx = 0;
         };
         auto upFetch = [&](const TranslatedShader& t) {
-            for (uint32_t p = 0; p < 96; p++)
+            for (uint32_t k = 0; k < t.vfUsedCount; k++)
             {
-                if (!(t.vfFlags[p] & 1)) continue;
+                const uint32_t p = t.vfUsed[k];
                 uint32_t d0 = GpuReg(0x4800 + 2 * p), d1 = GpuReg(0x4800 + 2 * p + 1);
                 if ((d0 & 3u) != 3u) continue;
                 uint32_t base = (d0 & ~3u) & 0x1FFFFFFFu, size = ((d1 >> 2) & 0xFFFFFFu) * 4;
@@ -2503,7 +3750,8 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     {
         s_clearCand++;
         static uint32_t logged = 0;
-        if (getenv("BO3_PASS_STATS") && r.swapCount > 30000 && r.swapCount % 600 == 0 && logged++ < 40)
+        static const bool passStats = getenv("BO3_PASS_STATS") != nullptr;
+        if (passStats && r.swapCount > 30000 && r.swapCount % 600 == 0 && logged++ < 40)
             Log("rect draw: vs %016llx ps %016llx vte 0x%X alphatest %d bias %g %g depthctl 0x%08X colors %u depth %d",
                 (unsigned long long)r.curVS, (unsigned long long)r.curPS, vte.value, int(Reg<reg::RB_COLORCONTROL>().alpha_test_enable),
                 cur.bias[0], cur.bias[1], depthCtl.value, pd.colorCount, depth ? 1 : 0);
@@ -2513,30 +3761,46 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
         cur.bias[0] == 0 && cur.bias[1] == 0)
         fastCleared = FastClear(cmd, colors, depth, pd, depthCtl, wx, wy, ssx, ssy, cur.sc);
     if (!fastCleared) PassBegin(cmd);
-    if (fastCleared) {}
+    g_lastDrawVS = r.curVS; g_lastDrawPS = r.curPS; g_lastDrawInfo[0] = r.passWidth; g_lastDrawInfo[1] = r.passHeight; g_lastDrawInfo[2] = count; g_lastDrawInfo[3] = uint32_t(di.prim_type);
+    g_lastDrawInfo[4] = pd.colorCount; g_lastDrawInfo[5] = depth ? 1 : 0; g_lastDrawInfo[6] = depthCtl.value; g_lastDrawInfo[7] = uint32_t(pd.color[0]); g_lastDrawInfo[8] = uint32_t(pd.depth); g_lastDrawInfo[9] = pd.blend[0]; g_lastDrawInfo[10] = pd.writeMask[0]; g_lastDrawInfo[11] = uint32_t(gs) | (uint32_t(pd.discard) << 8) | (uint32_t(hostFirstIndex >= 0) << 16);
+    // Intel's Windows driver (igvk64 31.0.101.2111) crashes inside vkCmdDraw on this one point-list draw (1 run in 5
+    // at the end-of-game transition: 320x192 colour-only pass): it is skipped there (BO3_INTEL_DRAW_SKIP=0 keeps it)
+    static const bool intelSkip = g_vk.props.vendorID == 0x8086 && !(getenv("BO3_INTEL_DRAW_SKIP") && atoi(getenv("BO3_INTEL_DRAW_SKIP")) == 0);
+    const bool skipDraw = intelSkip && r.curVS == 0x8e8b506a7e8690cbull && r.curPS == 0xdcf36030de9eb23dull &&
+                          di.prim_type == xenos::PrimitiveType::kPointList && r.passWidth == 320 && r.passHeight == 192;
+    if (fastCleared || skipDraw) {}
     else if (hostFirstIndex >= 0)
     {
         VkIndexType it = idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-        if (g_idxBound != int(it))
+        if (g_idxBound != int(it) || g_idxBoundBuf != hostIndexBuf)
         {
-            vkCmdBindIndexBuffer(cmd, Cur().indexRing.buffer, 0, it);
+            vkCmdBindIndexBuffer(cmd, hostIndexBuf, 0, it);
             g_idxBound = int(it);
+            g_idxBoundBuf = hostIndexBuf;
         }
-        static const bool zeroDraws = getenv("BO3_DBG_ZERO_DRAWS") != nullptr;   // (diagnostics: the per-draw fixed cost)
-        vkCmdDrawIndexed(cmd, zeroDraws ? 0 : count, 1, uint32_t(hostFirstIndex), int32_t(GpuReg(XE_GPU_REG_VGT_INDX_OFFSET)), 0);
+        static const bool zeroDrawsAll = getenv("BO3_DBG_ZERO_DRAWS") != nullptr;   // (diagnostics: the per-draw fixed cost)
+        static const bool tinyCount = getenv("BO3_DBG_TINY_COUNT") != nullptr;   // (diagnostics: every draw keeps its state but has 3 vertices - per-draw vs per-vertex cost)
+        static const bool skipShadow = getenv("BO3_DBG_SKIP_SHADOW") != nullptr;   // (diagnostics: depth-only 200x200 passes draw nothing)
+        const bool zeroDraws = zeroDrawsAll || (skipShadow && !r.passColor[0] && r.passWidth == 200 && r.passHeight == 200);
+        vkCmdDrawIndexed(cmd, zeroDraws ? 0 : (tinyCount && g_ab ? std::min<uint32_t>(count, 3) : count), 1, uint32_t(hostFirstIndex), int32_t(GpuReg(XE_GPU_REG_VGT_INDX_OFFSET)), 0);
+        if (static const bool dup = getenv("BO3_DBG_DUP_DRAWS") != nullptr; dup && g_ab && !zeroDraws) vkCmdDrawIndexed(cmd, tinyCount ? std::min<uint32_t>(count, 3) : count, 1, uint32_t(hostFirstIndex), int32_t(GpuReg(XE_GPU_REG_VGT_INDX_OFFSET)), 0);   // (diagnostics: the same draw twice - draw packet vs state flush cost)
     }
     else
     {
         // no geometry shaders: 6 host vertices per rectangle (3 guest) / quad (4 guest)
         uint32_t hostCount = !gs || g_vk.hasGs ? count : gs == 1 ? count / 3 * 6 : count / 4 * 6;
-        static const bool zeroDraws = getenv("BO3_DBG_ZERO_DRAWS") != nullptr;   // (diagnostics: the per-draw fixed cost)
-        vkCmdDraw(cmd, zeroDraws ? 0 : hostCount, 1, 0, indexed ? (indexBase & 0x1FFFFFFF) : 0);
+        static const bool zeroDrawsAll = getenv("BO3_DBG_ZERO_DRAWS") != nullptr;   // (diagnostics: the per-draw fixed cost)
+        static const bool tinyCount = getenv("BO3_DBG_TINY_COUNT") != nullptr;   // (diagnostics: every draw keeps its state but has 3 vertices - per-draw vs per-vertex cost)
+        static const bool skipShadow = getenv("BO3_DBG_SKIP_SHADOW") != nullptr;   // (diagnostics: depth-only 200x200 passes draw nothing)
+        const bool zeroDraws = zeroDrawsAll || (skipShadow && !r.passColor[0] && r.passWidth == 200 && r.passHeight == 200);
+        vkCmdDraw(cmd, zeroDraws ? 0 : (tinyCount && g_ab ? std::min<uint32_t>(hostCount, 3) : hostCount), 1, 0, indexed ? (indexBase & 0x1FFFFFFF) : 0);
+        if (static const bool dup = getenv("BO3_DBG_DUP_DRAWS") != nullptr; dup && g_ab && !zeroDraws) vkCmdDraw(cmd, tinyCount ? std::min<uint32_t>(hostCount, 3) : hostCount, 1, 0, indexed ? (indexBase & 0x1FFFFFFF) : 0);
     }
     if (TimingMode() == 3)
     {
         // per draw (rough: pipelined), by pixel shader and target size
-        char label[96];
-        snprintf(label, sizeof(label), "ps %016llx %ux%u", (unsigned long long)r.curPS, r.passWidth, r.passHeight);
+        char label[128];
+        snprintf(label, sizeof(label), "ps %016llx vs %016llx v%s %ux%u", (unsigned long long)r.curPS, (unsigned long long)r.curVS, count >= 3000 ? "3000+" : count >= 600 ? "600+" : count >= 100 ? "100+" : "<100", r.passWidth, r.passHeight);
         TimingMarkRaw(label);
     }
     if (vs->t.memexports || ps->t.memexports)
@@ -2566,9 +3830,58 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     }
     if (vs->t.memexports)
     {
-        // later draws/fetches may read what this one exported
-        EndPass(6);
-        MemoryBarrierAll(cmd);
+        // later draws/fetches may read what this one exported: deferred (see s_mxPend) unless the exported ranges are
+        // unknown or this is the compute emulation (its dispatch cannot run inside the pass)
+        const bool defer = !mxCompute && !mxEager && !mxExUnknown && mxExN > 0 && s_mxPendN + mxExN <= 16;
+        if (defer)
+        {
+            for (int i = 0; i < mxExN; i++) s_mxPend[s_mxPendN++] = mxEx[i];
+            s_mxPending = true;
+        }
+        else EndPass(6);
+        if (mxCompute)
+        {
+            // GPUs without vertex-stage storage writes (some Mali / PowerVR drivers): the exports - dropped from the
+            // graphics draw above - are done by the same vertex shader as a compute shader, one invocation per vertex
+            if (!vs->mxPipe && vs->mxBg.load(std::memory_order_acquire) == 1)
+            {
+                // being built by a pipeline thread: wait for it (skipping the export would corrupt what reads it later)
+                vs->mxWant.store(r.swapCount, std::memory_order_relaxed);
+                auto tw = std::chrono::steady_clock::now();
+                while (vs->mxBg.load(std::memory_order_acquire) == 1 && std::chrono::steady_clock::now() - tw < MemexportWaitCap())
+                    std::this_thread::sleep_for(std::chrono::microseconds(500));
+            }
+            if (!vs->mxPipe && vs->mxBg.load(std::memory_order_acquire) == 2) vs->mxPipe = vs->mxPipeBg.load();
+            if (!vs->mxPipe)
+            {
+                VkComputePipelineCreateInfo ci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+                ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, vs->mxModule, "main", nullptr };
+                ci.layout = r.pipelineLayout;
+                if (vkCreateComputePipelines(g_vk.device, g_vk.pipelineCache, 1, &ci, nullptr, &vs->mxPipe) != VK_SUCCESS)
+                {
+                    vs->mxPipe = VK_NULL_HANDLE;
+                    vs->mxModule = VK_NULL_HANDLE;
+                    LogError("renderer: memexport compute pipeline failed (vs %016llx)", (unsigned long long)r.curVS);
+                }
+            }
+            if (vs->mxPipe)
+            {
+                MemoryBarrierAll(cmd);
+                DrawConsts mc = vdc;
+                mc.psInfo[0] = indexed ? (indexBase & 0x1FFFFFFF) : 0;   // (index buffer address and vertex count for the compute shader)
+                mc.psInfo[1] = count;
+                mc.psInfo[2] = mc.psInfo[3] = 0;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vs->mxPipe);
+                vkCmdPushConstants(cmd, r.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, &mc);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r.pipelineLayout, 0, 1, &f.set0, g_constRing == 2 ? 0 : 2, cur.dyn);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r.pipelineLayout, 1, 1, &set1, 0, nullptr);
+                vkCmdDispatch(cmd, (count + 63) / 64, 1, 1);
+                g_computeDispatched = true;
+                static int mxLogged = 0;
+                if (mxLogged++ < 3) Log("renderer: memexport as compute: vs %016llx, %u vertices", (unsigned long long)r.curVS, count);
+            }
+        }
+        if (!defer) MemoryBarrierAll(cmd);
         r.memexportDraws++;
         r.guestWritesRecorded = true;
         static const bool mxLog = getenv("BO3_MEMEXPORT_LOG") != nullptr;
@@ -2586,6 +3899,20 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     static uint64_t frameDrawFrame = ~0ull;
     if (frameDrawFrame != r.swapCount) { frameDrawFrame = r.swapCount; frameDraw = 0; }
     frameDraw++;
+    {
+        // breadcrumbs for a lost device (RendererDumpBreadcrumbs): what was drawn last, and whether
+        // this vertex/pixel shader pair and target setup had not been used before
+        static uint64_t seenBits[4096];   // 256 Kbit: a hash of the combination (a rare false "seen" costs only the NEW mark)
+        uint64_t key = r.curVS * 0x9E3779B97F4A7C15ull ^ r.curPS ^ (uint64_t(colors[0] ? colors[0]->format + 1 : 0) << 56) ^
+                       (uint64_t(depth ? depth->format + 1 : 0) << 52) ^ (uint64_t(uint32_t(di.prim_type)) << 44) ^ (uint64_t(colorMask & 15) << 40) ^
+                       (uint64_t(GpuReg(kBlendRegs[0]) & 0xFFFFFF) << 8);
+        const uint32_t cn = s_crumbN.load(std::memory_order_relaxed);
+        s_crumbN.store(cn + 1, std::memory_order_relaxed);   // (the recorder thread is the only writer: no locked add)
+        Breadcrumb& b = s_crumbs[cn % kCrumbs];
+        b = { r.swapCount, frameDraw, r.curVS, r.curPS, count, uint32_t(di.prim_type), uint32_t(surface.msaa_samples),
+              colors[0] ? colors[0]->format : 99u, colors[0] ? colors[0]->pitch : 0u, depth ? depth->format : 99u, GpuReg(kBlendRegs[0]), colorMask,
+              uint32_t(vs->t.memexports), [&] { uint64_t h = (key * 0x9E3779B97F4A7C15ull) >> 46; uint64_t& w = seenBits[h >> 6]; uint64_t m = 1ull << (h & 63); bool fresh = !(w & m); w |= m; return fresh; }() };
+    }
     if (g_frameLog)
     {
         // BO3_FRAME_DUMP_DRAWS=n,m,...: dump the bound colour (or depth) target after those draws
@@ -2630,6 +3957,53 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     }
     r.drawCount++;
     r.vertCount += count;
+    g_vertTotal += count;
+    if (static const long logFrame = getenv("BO3_DRAW_LOG") ? atol(getenv("BO3_DRAW_LOG")) : -1; logFrame >= 0 && r.swapCount >= uint64_t(logFrame) && r.swapCount < uint64_t(logFrame) + 2)
+    {
+        static uint64_t lsw = ~0ull; static uint32_t li = 0;
+        if (lsw != r.swapCount) { lsw = r.swapCount; li = 0; Log("drawlog: ---- frame %llu", (unsigned long long)r.swapCount); }
+        char tb[256]; int o = 0;
+        for (uint32_t tx = 0; tx < 32 && o < 200; tx++)
+            if (ps->t.texturesUsed & (1u << tx))
+                o += snprintf(tb + o, sizeof(tb) - o, " t%u[%08X %08X %08X %08X]", tx, GpuReg(0x4800 + tx * 6), GpuReg(0x4800 + tx * 6 + 1), GpuReg(0x4800 + tx * 6 + 2), GpuReg(0x4800 + tx * 6 + 3));
+        tb[o] = 0;
+        auto fc = [](uint32_t k, uint32_t c) { uint32_t w = GpuReg(0x4000 + (256 + k) * 4 + c); float f; memcpy(&f, &w, 4); return f; };
+        static const char* drawLogVtx = getenv("BO3_DRAW_LOG_VTX");   // (looked up once: this runs for every draw)
+        if (drawLogVtx && r.curPS == strtoull(drawLogVtx, nullptr, 16) && vs->t.vfUsedCount)
+        {
+            const uint32_t p = vs->t.vfUsed[0];
+            uint32_t d0 = GpuReg(0x4800 + 2 * p), d1 = GpuReg(0x4800 + 2 * p + 1);
+            uint32_t base = (d0 & ~3u) & 0x1FFFFFFFu, nd = std::min<uint32_t>((d1 >> 2) & 0xFFFFFFu, 48);
+            char vb[1200]; int vo = snprintf(vb, sizeof(vb), "vtx@%08X size %u:", base, (d1 >> 2) & 0xFFFFFFu);
+            for (uint32_t k = 0; k < nd && vo < 1100; k++) { uint32_t w; memcpy(&w, g_base + 0xA0000000ull + base + k * 4, 4); w = __builtin_bswap32(w); float f; memcpy(&f, &w, 4); vo += snprintf(vb + vo, sizeof(vb) - vo, " %g", f); }
+            Log("drawlog:   %s", vb);
+        }
+        Log("drawlog: #%u vs %016llx ps %016llx n=%u pass %ux%u col %u%s c254[%g %g %g %g] c255[%g %g %g %g]", li++, (unsigned long long)r.curVS, (unsigned long long)r.curPS, count, r.passWidth, r.passHeight, pd.colorCount, tb,
+            fc(254,0), fc(254,1), fc(254,2), fc(254,3), fc(255,0), fc(255,1), fc(255,2), fc(255,3));
+    }
+    if (static const bool drawStats = getenv("BO3_DRAW_STATS") != nullptr; drawStats)
+    {
+        static std::map<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, uint64_t>> acc;   // (vs, ps) -> draws, vertices
+        static std::map<uint32_t, uint64_t> sizes;
+        static uint64_t frames = 0, lastSwap = 0;
+        auto& e = acc[{ r.curVS, r.curPS }]; e.first++; e.second += count;
+        sizes[count < 64 ? 0 : count < 256 ? 1 : count < 1024 ? 2 : count < 4096 ? 3 : count < 16384 ? 4 : 5] += count;
+        if (r.swapCount / 120 != lastSwap)
+        {
+            lastSwap = r.swapCount / 120;
+            std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> v;
+            uint64_t tot = 0, draws = 0;
+            for (auto& [k2, x] : acc) { v.push_back({ x.second, { x.first, k2.first ^ (k2.second * 31) } }); tot += x.second; draws += x.first; }
+            std::sort(v.rbegin(), v.rend());
+            Log("drawstats: %llu draws %llu vertices (%zu shader pairs); vertices by draw size <64:%.0f%% <256:%.0f%% <1k:%.0f%% <4k:%.0f%% <16k:%.0f%% bigger:%.0f%%",
+                (unsigned long long)draws, (unsigned long long)tot, acc.size(), 100.0 * sizes[0] / std::max<uint64_t>(tot, 1), 100.0 * sizes[1] / std::max<uint64_t>(tot, 1),
+                100.0 * sizes[2] / std::max<uint64_t>(tot, 1), 100.0 * sizes[3] / std::max<uint64_t>(tot, 1), 100.0 * sizes[4] / std::max<uint64_t>(tot, 1), 100.0 * sizes[5] / std::max<uint64_t>(tot, 1));
+            for (size_t i = 0; i < v.size() && i < 8; i++)
+                for (auto& [k2, x] : acc) if ((k2.first ^ (k2.second * 31)) == v[i].second.second)
+                { Log("  vs %016llx ps %016llx: %llu draws, %llu vertices (%.0f%%)", (unsigned long long)k2.first, (unsigned long long)k2.second, (unsigned long long)x.first, (unsigned long long)x.second, 100.0 * x.second / std::max<uint64_t>(tot, 1)); break; }
+            acc.clear(); sizes.clear();
+        }
+    }
     // Hand the GPU work in chunks while recording, so it runs in parallel with the command
     // processor instead of waiting for a whole frame to be recorded (BO3_SUBMIT_EVERY=n draws).
     static const uint32_t submitEvery = getenv("BO3_SUBMIT_EVERY") ? uint32_t(atoi(getenv("BO3_SUBMIT_EVERY"))) : 0;
@@ -2654,7 +4028,60 @@ void UpdateOverlayNow()
     static double idle0 = 0;
     auto now = clk::now();
     worst = std::max(worst, std::chrono::duration<double, std::milli>(now - lastFrame).count());
+    // a long frame (stutter): where the time went - the command processor waiting for the game's own threads
+    // (idle: the guest side was late) or busy (the renderer / GPU was)
+    {
+        static double idlePrev = 0;
+        static uint64_t drawsPrev = 0, resolvesPrev = 0;
+        double gap = std::chrono::duration<double, std::milli>(now - lastFrame).count();
+        if (gap > 70.0)
+            Log("renderer: spike %.0f ms - command processor idle %.0f ms, %llu draws, %llu resolves in that frame", gap,
+                g_cpIdleTotalMs - idlePrev, (unsigned long long)(r.drawCount - drawsPrev), (unsigned long long)(r.resolveCount - resolvesPrev));
+        idlePrev = g_cpIdleTotalMs; drawsPrev = r.drawCount; resolvesPrev = r.resolveCount;
+    }
     lastFrame = now;
+    // the loading bar (always on): shader translations + pipeline builds queued since the burst began, plus the pipelines of the
+    // previous runs not queued yet; shown for bursts of a few jobs (not for the odd single pipeline) and a moment after
+    {
+        static uint64_t base = 0;
+        static bool active = false, shown = false;
+        static clk::time_point lastBusy = now, activeSince = now;
+        const uint64_t added = g_workAdded.load();
+        const int pend = s_jobsPending.load() + s_pipeJobsPending.load(), rem = s_prewarmRemaining.load();
+        {
+            // builders above normal priority while the backlog lasts (see ApplyBuildPriority); on a CPU with 4 cores or fewer the game is also paced
+            // down (emulated vsync) while the preload holds the load, so its threads leave the cores to the builders
+            static clk::time_point backlogSince = now;
+            static int savedHz = 0;
+            if (pend == 0) backlogSince = now;
+            const bool preloading = s_prewarmActive.load();
+            // (above normal only while the load is held: with the game running, builders above it starved it - a 30 s freeze on 2 cores)
+            s_buildBoost.store(preloading ? 2 : (pend > 0 && now - backlogSince > std::chrono::seconds(8)) ? 1 : 0, std::memory_order_relaxed);
+            if (std::thread::hardware_concurrency() <= 4)
+            {
+                if (preloading && !savedHz) { savedHz = GpuFrameLimit(); GpuSetFrameLimit(15); }
+                else if (!preloading && savedHz) { GpuSetFrameLimit(savedHz); savedHz = 0; }
+            }
+        }
+        if (pend + rem > 0)
+        {
+            if (!active) { active = true; activeSince = now; base = added - std::min<uint64_t>(added, uint64_t(pend)); }
+            lastBusy = now;
+        }
+        if (active)
+        {
+            const double total = double(added - base) + rem, done = double(added - base) - pend;
+            if (pend + rem == 0 && now - lastBusy > std::chrono::milliseconds(1500)) { active = false; shown = false; OverlayProgressSet(-1, nullptr); }
+            else if (total >= 4 || shown || now - activeSince > std::chrono::milliseconds(300))   // (a lone pipeline that takes seconds on a slow CPU counts too)
+            {
+                shown = true;
+                float frac = total > 0 ? float(std::clamp(done / total, 0.0, 1.0)) : 1.0f;
+                char lb[48];
+                snprintf(lb, sizeof(lb), "CARGA DE SHADERS %d%%", int(frac * 100.0f));
+                OverlayProgressSet(frac, lb);
+            }
+        }
+    }
     frames++;
     double win = std::chrono::duration<double>(now - winStart).count();
     if (win < 0.5) return;
@@ -2689,6 +4116,8 @@ void UpdateOverlayNow()
 
 void UpdateOverlay() { UpdateOverlayNow(); }
 void RendererSetOverlay(int mode) { g_overlayMode = std::clamp(mode, 0, 2); }
+static std::atomic<int> g_fsr{ 0 };
+void RendererSetFsr(int mode) { g_fsr = std::clamp(mode, 0, 1); }
 int RendererOverlay() { return g_overlayMode.load(); }
 
 // presentation (RendererSwap): the swapchain is used by the command processor (acquire) and the
@@ -2711,6 +4140,122 @@ static void AfterPresent()
             fclose(f);
             remove(sf);
         }
+    // Menus and loading screens (a few dozen draws a frame, no 3D scene) draw at 100 %: their text and widgets are small and fall apart at a
+    // lower internal resolution (and cost almost nothing there); the player's scale comes back as soon as a 3D scene (hundreds of draws) is drawn.
+    {
+        static uint64_t drawsPrev = 0;
+        static int menuFrames = 0, sceneFrames = 0;
+        static bool menuMode = false;
+        static const bool noMenuFull = getenv("BO3_NO_MENU_FULLRES") != nullptr || ConfigValue("menu_fullres") == "0";
+        // a GPU that needs more than 14 ms per frame for the menus at 100 % (an integrated Intel one: 40-58 ms) keeps the player's resolution there
+        static int slowFrames = 0;
+        static bool slowGpu = false;
+        uint64_t d = r.drawCount - drawsPrev;
+        drawsPrev = r.drawCount;
+        if (d < 220) { menuFrames++; sceneFrames = 0; }
+        else if (d > 360) { sceneFrames++; menuFrames = 0; }
+        const float user = g_userScale.load();
+        const float eff = g_dynScale.load() > 0 ? g_dynScale.load() : user;   // (the scale the 3D scenes use)
+        if (menuMode && !slowGpu)
+        {
+            slowFrames = g_gpuFrameEma.load() > 14.0f ? slowFrames + 1 : 0;
+            if (slowFrames >= 90) { slowGpu = true; Log("renderer: menus at x1 cost %.0f ms of GPU per frame here: the player's resolution stays in the menus", g_gpuFrameEma.load()); }
+        }
+        if (!noMenuFull && !slowGpu && user > 0 && user < 0.99f)
+        {
+            if (!menuMode && menuFrames >= 45) { menuMode = true; g_pendingScale = 60; Log("renderer: menu: internal resolution x1 (the player's x%g returns in the game)", user); }
+            else if (menuMode && sceneFrames >= 20) { menuMode = false; g_pendingScale = uint32_t(R(eff * 60)); Log("renderer: game: internal resolution x%g", eff); }
+        }
+        else if (menuMode) { menuMode = false; g_pendingScale = uint32_t(R(eff * 60)); }   // (switched off while in menu mode: back to the player's scale)
+        else menuMode = false;
+        // Dynamic resolution (ini dynamic_res=1 / BO3_DYNAMIC_RES=1): in a 3D scene the internal resolution follows the GPU, between 25 % and the
+        // player's choice, to hold about 30 fps: down a step when it runs under 27.5 fps with the GPU busy more than 18 ms a frame (at most every 8 s),
+        // up a step after 25 s of 29.5+ fps with the GPU under 11 ms. A change rebuilds the render targets (a short hitch), so it is slow on purpose.
+        static const bool dyn = (ConfigValue("dynamic_res") == "1" || (getenv("BO3_DYNAMIC_RES") && *getenv("BO3_DYNAMIC_RES") == '1')) && !getenv("BO3_NO_DYNAMIC_RES");
+        if (dyn && user > 0 && !menuMode && sceneFrames >= 60)
+        {
+            static uint64_t winSwap = 0;
+            static auto winStart = std::chrono::steady_clock::now(), lastChange = std::chrono::steady_clock::now();
+            // a window is 120 frames, or 6 seconds when the game crawls (at 5 fps 120 frames took 24 s per step)
+            if (r.swapCount - winSwap >= 120 || (r.swapCount - winSwap >= 20 && std::chrono::duration<double>(std::chrono::steady_clock::now() - winStart).count() >= 6.0))
+            {
+                const auto nowT = std::chrono::steady_clock::now();
+                const double secs = std::chrono::duration<double>(nowT - winStart).count(), since = std::chrono::duration<double>(nowT - lastChange).count();
+                const double fps = secs > 0 ? double(r.swapCount - winSwap) / secs : 0;
+                const uint64_t framesInWindow = r.swapCount - winSwap;
+                winSwap = r.swapCount;
+                winStart = nowT;
+                static const float steps[] = { 0.25f, 0.35f, 0.5f, 0.75f, 1.0f };
+                const float cur = g_dynScale.load() > 0 ? g_dynScale.load() : user;
+                int idx = 0;
+                for (int i = 0; i < 5; i++) if (std::fabs(steps[i] - cur) < std::fabs(steps[idx] - cur)) idx = i;
+                const float gpu = g_gpuFrameEma.load();
+                float want = 0;
+                if (fps < 27.5 && gpu > 18.0f && idx > 0 && since > 8) want = steps[std::max(0, idx - (fps < 8 ? 4 : fps < 15 ? 2 : 1))];   // (several steps at once when it crawls)
+                else if (fps >= 29.5 && gpu < 11.0f && since > 25 && framesInWindow >= 100 && idx < 4 && steps[idx + 1] <= user + 0.01f) want = steps[idx + 1];
+                if (want > 0)
+                {
+                    g_dynScale = want;
+                    g_pendingScale = uint32_t(R(want * 60));
+                    lastChange = nowT;
+                    Log("renderer: dynamic resolution: %.1f fps, GPU %.0f ms -> x%g", fps, gpu, want);
+                }
+            }
+        }
+    }
+    // The scene share for the next frame (never changed inside one): fixed by BO3_SCENE_SHARE, or moved by the GPU's time against the frame limit
+    // (BO3_SCENE_DYNAMIC=1 / ini scene_dynamic=1): down a step when the GPU takes over 97% of the frame's time (two steps over 112%), up one step
+    // after 1.5 s under 80% of it. Steps: 100, 92, 84, 76, 70, 64, 58 %. Only in 3D scenes (hundreds of draws), never in menus.
+    {
+        static const float fixedShare = getenv("BO3_SCENE_SHARE") ? std::clamp(float(atof(getenv("BO3_SCENE_SHARE"))), 0.5f, 1.0f) : 0.0f;
+        static const bool dynShare = !fixedShare && ((getenv("BO3_SCENE_DYNAMIC") && *getenv("BO3_SCENE_DYNAMIC") == '1') || ConfigValue("scene_dynamic") == "1");
+        static uint64_t drawsPrev2 = 0;
+        static int sceneRun = 0, goodRun = 0;
+        static int step = 0;
+        static const float kSteps[] = { 1.0f, 0.92f, 0.84f, 0.76f, 0.70f, 0.64f, 0.58f };
+        const uint64_t d2 = r.drawCount - drawsPrev2;
+        drawsPrev2 = r.drawCount;
+        sceneRun = d2 > 360 ? sceneRun + 1 : d2 < 220 ? 0 : sceneRun;
+        if (fixedShare > 0) g_sceneShareGoal = fixedShare;
+        else if (dynShare)
+        {
+            const int hz = std::clamp(GpuFrameLimit(), 24, 120);
+            const float budget = 1000.0f / float(hz), gpu = g_gpuFrameEma.load();
+            static int cooldown = 0, judgeIn = 0, lockFrames = 0;
+            static float gpuAtStep = 0;
+            if (sceneRun < 30) { step = 0; goodRun = 0; cooldown = judgeIn = 0; }
+            else
+            {
+                if (lockFrames > 0) lockFrames--;
+                if (cooldown > 0) cooldown--;
+                // a step down must have bought something: the GPU time 30 frames later is under 97% of what it was, else the scene's pixels are
+                // not what costs here (shadows, vertices, resolves...): the step is taken back and no more are tried for 20 s
+                if (judgeIn > 0 && --judgeIn == 0 && gpu > gpuAtStep * 0.97f && step > 0)
+                {
+                    step--;
+                    lockFrames = hz * 20;
+                    cooldown = 30;
+                    Log("renderer: scene share back to %.0f%%: the GPU time did not fall (%.1f -> %.1f ms), the scene's pixels are not the cost", kSteps[step] * 100, gpuAtStep, gpu);
+                }
+                else if (cooldown == 0 && judgeIn == 0)
+                {
+                    const bool down2 = gpu > budget * 1.12f && step < 5, down1 = gpu > budget * 0.97f && step < 6;
+                    if ((down2 || down1) && lockFrames == 0)
+                    {
+                        step = std::min(6, step + (down2 ? 2 : 1)); goodRun = 0; cooldown = 30; judgeIn = 30; gpuAtStep = gpu;
+                        Log("renderer: scene share %.0f%% (GPU %.1f ms of %.1f)", kSteps[step] * 100, gpu, budget);
+                    }
+                    else if (gpu < budget * 0.80f && step > 0)
+                    {
+                        if (++goodRun >= int(hz * 1.5f)) { step--; goodRun = 0; cooldown = 30; judgeIn = 0; Log("renderer: scene share %.0f%% (GPU %.1f ms of %.1f)", kSteps[step] * 100, gpu, budget); }
+                    }
+                    else goodRun = 0;
+                }
+            }
+            g_sceneShareGoal = kSteps[step];
+        }
+        s_frameShare = g_sceneShareGoal.load();
+    }
     uint32_t ps6 = g_pendingScale.exchange(0);
     int psq = g_pendingShadows.exchange(-1);
     bool scaleChange = ps6 && std::fabs(float(ps6) / 60.0f - g_scale) > 0.01f, shadowChange = psq >= 0 && psq != g_shadowQuality;
@@ -2785,6 +4330,10 @@ static void AfterPresent()
             long rssPages = 0;
             if (FILE* f = fopen("/proc/self/statm", "r")) { long vm; if (fscanf(f, "%ld %ld", &vm, &rssPages) != 2) rssPages = 0; fclose(f); }
             extern size_t TextureCacheEntries(), TextureCacheGraveyard();
+            extern size_t HostAvailableMemoryMB(), HostFootprintMB();
+#ifdef BO3_IOS
+            rssPages = long(HostFootprintMB() * 1024 * 1024 / sysconf(_SC_PAGESIZE));   // (iOS: the footprint jetsam looks at)
+#endif
             // CPU temperature (Linux hwmon: k10temp / coretemp / cpu_thermal): laptops slow down when hot
             static std::string tempPath = [] {
                 for (int i = 0; i < 16; i++)
@@ -2802,10 +4351,22 @@ static void AfterPresent()
             }();
             int tempC = -1;
             if (!tempPath.empty()) if (FILE* f = fopen(tempPath.c_str(), "r")) { int mc; if (fscanf(f, "%d", &mc) == 1) tempC = mc / 1000; fclose(f); }
-            Log("status: CPU %d C, frame %llu, %.1f fps, RSS %ld MB, %zu textures, %zu pipelines, %zu shaders, %zu RTs, %zu resolves, graveyard %zu",
+            ThreadCpuReport();
+        Log("status: CPU %d C, frame %llu, %.1f fps, RSS %ld MB, %zu textures, %zu pipelines, %zu shaders, %zu RTs, %zu resolves, graveyard %zu",
                 tempC, (unsigned long long)r.swapCount, sec > 0 ? 120.0 / sec : 0.0, rssPages * (sysconf(_SC_PAGESIZE) / 1024) / 1024,
                 TextureCacheEntries(), r.pipelines.size(), r.shaders.size(), r.rts.size(), r.resolved.size() + r.resolvedDepth.size(),
                 TextureCacheGraveyard());
+#ifdef BO3_IOS
+            Log("status: memory footprint %zu MB, %zu MB still available to the app", HostFootprintMB(), HostAvailableMemoryMB());
+#endif
+            {
+                extern uint64_t TextureCacheUploadFailures();
+                static uint64_t prevFail = 0, prevSkip = 0;
+                uint64_t fails = TextureCacheUploadFailures(), skipP = r.skip[6];
+                Log("status: %llu texture uploads did not fit this interval (frame buffers full), %llu draws skipped for pipelines not ready (%.0f per frame)",
+                    (unsigned long long)(fails - prevFail), (unsigned long long)(skipP - prevSkip), double(skipP - prevSkip) / 120.0);
+                prevFail = fails; prevSkip = skipP;
+            }
             if (g_vk.guestCopy) Log("status: copy mode, %.2f MB/frame uploaded", WatchCopyTakeStats() / 1048576.0 / 120.0);
         }
         Log("renderer: worst frame %.1f ms, shader load %.1f ms (cp thread), pipeline creation %.1f ms (background), %d shaders + %d pipelines compiling, %llu + %llu draws skipped for them",
@@ -2845,6 +4406,7 @@ static void AfterPresent()
             (unsigned long long)r.swapCount, 120.0 / std::chrono::duration<double>(now - last).count(),
             (unsigned long long)r.drawCount, (unsigned long long)r.resolveCount, r.shaders.size(), r.pipelines.size(),
             r.rts.size(), r.resolved.size());
+        if (r.skip[11]) { Log("renderer: effects low: %.0f blended draws/frame skipped", r.skip[11] / 120.0); r.skip[11] = 0; }
         Log("renderer: %.1f passes/frame, %.2f MB/frame texture uploads, %llu memexport draws, %llu guest-write flushes", r.passCount / 120.0, TextureCacheUploadedBytes() / 120.0 / 1048576.0, (unsigned long long)r.memexportDraws, (unsigned long long)r.guestWriteFlushes);
         r.passCount = 0;
         if (getenv("BO3_PASS_STATS"))
@@ -2856,6 +4418,11 @@ static void AfterPresent()
         memset(s_passEnd, 0, sizeof(s_passEnd));
         memset(s_passEndMpx, 0, sizeof(s_passEndMpx));
         s_clearFolded = s_clearFast = s_clearPending = s_clearCand = 0;
+        if (uint32_t vs[4]; (TextureCacheVideoStats(vs), vs[0] + vs[1] + vs[2] + vs[3]) > 0)
+            Log("renderer: video textures (last interval): %u uploaded, %u waits for the decoder to hold still, %u dropped (changed while read), %u forced although torn", vs[0], vs[1], vs[2], vs[3]);
+        Log("renderer: index cache: %llu reused, %llu converted, %llu through the frame ring", (unsigned long long)s_idxHits,
+            (unsigned long long)s_idxMisses, (unsigned long long)s_idxFallbacks);
+        s_idxHits = s_idxMisses = s_idxFallbacks = 0;
         Log("renderer: skipped draws: mode %llu, empty %llu, prim %llu, shader %llu, pitch %llu, no-target %llu, pipeline %llu, textures %llu, uniforms %llu, scissor %llu",
             (unsigned long long)r.skip[0], (unsigned long long)r.skip[1], (unsigned long long)r.skip[2], (unsigned long long)r.skip[3],
             (unsigned long long)r.skip[4], (unsigned long long)r.skip[5], (unsigned long long)r.skip[6], (unsigned long long)r.skip[7],
@@ -2867,6 +4434,8 @@ static void AfterPresent()
 void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
 {
     if (!r.ready) return;
+    PrewarmStep();
+    PreloadStep();
     BeginFrame();
     EndPass(9);
     Frame& f = Cur();
@@ -2916,12 +4485,14 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
             }
         if (shotNow && res->img.format == VK_FORMAT_R8G8B8A8_UNORM)
         {
-            if (g_overlayMode.load() || PlatformTouchUi())   // normally drawn on the swapchain image only
+            if (g_overlayMode.load() || PlatformTouchUi() || OverlayProgressVisible())   // normally drawn on the swapchain image only
             {
                 UpdateOverlay();
                 VkTransition(f.cmd, res->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                 if (g_overlayMode.load()) OverlayRecord(f.cmd, res->img.image, { sw, sh });
                 if (PlatformTouchUi()) OverlayButtonRecord(f.cmd, res->img.image, { sw, sh });
+                OverlayProgressRecord(f.cmd, res->img.image, { sw, sh });
+                OverlayBannerRecord(f.cmd, res->img.image, { sw, sh });
                 VkTransition(f.cmd, res->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             }
             static VkBufferObj rb = VkCreateBuffer(uint64_t(4096) * 4096 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
@@ -2960,7 +4531,14 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     VkResult ar;
     {
         std::lock_guard swapLock(s_swapLock);
+#ifdef __APPLE__
+        // (not while the app is in the background; and never for ever: a layer that no longer gives drawables ends as a stale swapchain)
+        VkWaitForeground();
+        ar = vkAcquireNextImageKHR(g_vk.device, g_vk.swapchain, 1000000000ull, f.acquired, VK_NULL_HANDLE, &imageIndex);
+        if (ar == VK_TIMEOUT || ar == VK_NOT_READY) { LogWarn("vk: no drawable in 1 s - the swapchain is made again"); ar = VK_ERROR_OUT_OF_DATE_KHR; }
+#else
         ar = vkAcquireNextImageKHR(g_vk.device, g_vk.swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &imageIndex);
+#endif
     }
     {
         double ams = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
@@ -2970,7 +4548,7 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkBeginCommandBuffer(f.presentCmd, &bi));
-    if (ar == VK_ERROR_OUT_OF_DATE_KHR)
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_ERROR_SURFACE_LOST_KHR)
     {
         VK_CHECK(vkEndCommandBuffer(f.presentCmd));
         VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -2979,7 +4557,7 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
         QueueSync();
         VK_CHECK(vkResetFences(g_vk.device, 1, &f.fence));
         WatchFlushForGpu();
-        VK_CHECK(vkQueueSubmit(g_vk.queue, 1, &si, f.fence));
+        VK_CHECK(VkQueueSubmitFg(g_vk.queue, 1, &si, f.fence));
         VkRecreateSwapchain();
         CreatePresentSemaphores();
         r.frameIndex = (r.frameIndex + 1) % kFrames;
@@ -2995,17 +4573,24 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     {
         float sx = float(g_vk.swapExtent.width) / sw, sy = float(g_vk.swapExtent.height) / sh, sc = std::min(sx, sy);
         int dw = int(sw * sc), dh = int(sh * sc), dx = (int(g_vk.swapExtent.width) - dw) / 2, dy = (int(g_vk.swapExtent.height) - dh) / 2;
+        // FSR 1 (EASU + RCAS) when upscaling and asked for: the upscaled image is then copied 1:1
+        VkImage fsrOut = VK_NULL_HANDLE;
+        if (g_fsr.load() && dw > int(sw) && dh > int(sh))
+            fsrOut = FsrRecord(pc, res->img, sw, sh, uint32_t(dw), uint32_t(dh), r.frameIndex, 0.25f);
         VkImageBlit b{};
         b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        b.srcOffsets[1] = { int(sw), int(sh), 1 };
+        b.srcOffsets[1] = fsrOut ? VkOffset3D{ dw, dh, 1 } : VkOffset3D{ int(sw), int(sh), 1 };
         b.dstSubresource = b.srcSubresource;
         b.dstOffsets[0] = { dx, dy, 0 };
         b.dstOffsets[1] = { dx + dw, dy + dh, 1 };
-        vkCmdBlitImage(pc, res->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+        vkCmdBlitImage(pc, fsrOut ? fsrOut : res->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                       fsrOut ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     }
     UpdateOverlay();
     if (g_overlayMode.load()) OverlayRecord(pc, img, g_vk.swapExtent);
     if (PlatformTouchUi()) OverlayButtonRecord(pc, img, g_vk.swapExtent);
+    OverlayProgressRecord(pc, img, g_vk.swapExtent);
+    OverlayBannerRecord(pc, img, g_vk.swapExtent);
     VkTransitionRaw(pc, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     VK_CHECK(vkEndCommandBuffer(pc));
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -3045,7 +4630,7 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
             psi.signalSemaphoreCount = 1;
             psi.pSignalSemaphores = &ready;
             WatchFlushForGpu();
-            VK_CHECK(vkQueueSubmit(g_vk.queue, 1, &psi, fence));
+            VK_CHECK(VkQueueSubmitFg(g_vk.queue, 1, &psi, fence));
             uint32_t idx = imageIndex;
             VkPresentInfoKHR ppi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
             ppi.waitSemaphoreCount = 1;
@@ -3057,18 +4642,19 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
             VkResult pr;
             {
                 std::lock_guard swapLock(s_swapLock);
-                pr = vkQueuePresentKHR(g_vk.queue, &ppi);
+                pr = VkQueuePresentFg(g_vk.queue, &ppi);
             }
             s_presentUs += uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tp).count());
 #ifdef __ANDROID__
             static uint32_t presented = 0;
             if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)
-                if (++presented == 300) { VkWriteGpuState("ok"); Log("renderer: 300 frames presented"); }
+                if (presented == 8) OverlayMarkReady();
+                if (++presented == 40) { VkWriteGpuState("ok"); Log("renderer: 40 frames presented"); }   // (the first start compiles shaders at 4-7 fps: 300 frames took over a minute, and a start closed before that was counted as "no picture" and moved the driver down the recovery ladder)
             static bool warned = false;
             if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR && !warned) { warned = true; LogError("renderer: vkQueuePresentKHR returned %d", int(pr)); }
             if (pr == VK_SUBOPTIMAL_KHR) pr = VK_SUCCESS;   // (identity preTransform in landscape: see below)
 #endif
-            if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) s_presentStale = true;
+            if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) s_presentStale = true;
         });
         if (s_presentStale.exchange(false) || g_vk.swapchainDirty)
         {
@@ -3084,7 +4670,7 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     QueueSync();   // (the frame's last submit may still be on the submit thread)
     VK_CHECK(vkResetFences(g_vk.device, 1, &f.fence));
     WatchFlushForGpu();
-        VK_CHECK(vkQueueSubmit(g_vk.queue, 1, &si, f.fence));
+        VK_CHECK(VkQueueSubmitFg(g_vk.queue, 1, &si, f.fence));
     WriteDumps();
     if (r.pendingShot)
     {
@@ -3110,13 +4696,14 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     VkResult pr;
     {
         std::lock_guard swapLock(s_swapLock);
-        pr = vkQueuePresentKHR(g_vk.queue, &pi);
+        pr = VkQueuePresentFg(g_vk.queue, &pi);
     }
 #ifdef __ANDROID__
     {
         static uint32_t presented = 0;
         if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)
-            if (++presented == 300) { VkWriteGpuState("ok"); Log("renderer: 300 frames presented"); }
+            if (presented == 8) OverlayMarkReady();
+                if (++presented == 300) { VkWriteGpuState("ok"); Log("renderer: 300 frames presented"); }
         static bool warned = false;
         if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR && !warned) { warned = true; LogError("renderer: vkQueuePresentKHR returned %d", int(pr)); }
     }
@@ -3126,7 +4713,7 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     // identity preTransform in landscape is always "suboptimal" (the compositor rotates): keep it
     if (pr == VK_SUBOPTIMAL_KHR) pr = VK_SUCCESS;
 #endif
-    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || g_vk.swapchainDirty)
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR || g_vk.swapchainDirty)
     {
         VkRecreateSwapchain();
         CreatePresentSemaphores();
@@ -3158,7 +4745,7 @@ void RendererFlushGuestWrites()
         QueueSync();
         VK_CHECK(vkResetFences(g_vk.device, 1, &f.fence));
         WatchFlushForGpu();
-        VK_CHECK(vkQueueSubmit(g_vk.queue, 1, &si, f.fence));
+        VK_CHECK(VkQueueSubmitFg(g_vk.queue, 1, &si, f.fence));
         r.midFrameRestart = true;
     }
     QueueSync();
@@ -3264,7 +4851,7 @@ void SubmitOne(VkCommandBuffer cb, VkFence fence)
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
     WatchFlushForGpu();
-        VK_CHECK(vkQueueSubmit(g_vk.queue, cb ? 1 : 0, cb ? &si : nullptr, fence));
+        VK_CHECK(VkQueueSubmitFg(g_vk.queue, cb ? 1 : 0, cb ? &si : nullptr, fence));
 }
 
 // After submitting work: the pending writes become visible when it completes.
@@ -3388,7 +4975,7 @@ void SubmitRecorded()
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(f.cmd, &bi));
-        g_idxBound = -1;
+        g_idxBound = -1; g_idxBoundBuf = VK_NULL_HANDLE;
         BusyMark(f, false);
     }
 }
@@ -3402,8 +4989,8 @@ void RendererSubmitPending()
 }
 
 float RendererScale() { return g_scale; }
-void RendererSetShadowQuality(int q) { g_pendingShadows = std::clamp(q, 0, 1); }
-void RendererSetScale(float s) { g_pendingScale = uint32_t(R(std::clamp(s, 0.25f, 4.0f) * 60)); Log("renderer: scale request x%g (now x%g)", s, g_scale); }   // (1/60 steps: 0.25 = 180p, 0.35 = 252p, 0.5 = 360p)
+void RendererSetShadowQuality(int q) { g_pendingShadows = std::clamp(q, 0, 2); }   // (0 low = half size, 1 high, 2 off = the shadow maps are not drawn)
+void RendererSetScale(float s) { g_userScale = std::clamp(s, 0.25f, 4.0f); g_dynScale = 0; g_pendingScale = uint32_t(R(std::clamp(s, 0.25f, 4.0f) * 60)); Log("renderer: scale request x%g (now x%g)", s, g_scale); }   // (1/60 steps: 0.25 = 180p, 0.35 = 252p, 0.5 = 360p)
 
 bool g_ab = false;
 bool AbOld(const char* name)
@@ -3412,3 +4999,6 @@ bool AbOld(const char* name)
     return g_ab && (!want || !strcmp(want, name));
 }
 bool g_computeDispatched = false;   // a compute dispatch may have disturbed graphics push constants
+
+// cumulative vertices, presented frames and GPU busy time (diagnostics: BO3_DVAR_FUZZ)
+void RendererTotals(uint64_t* verts, uint64_t* swaps, double* gpuMs) { *verts = g_vertTotal; *swaps = r.swapCount; *gpuMs = g_gpuMsTotal; }

@@ -113,11 +113,11 @@ if fn:
         m = next((m for m in maps if m[0] <= ip < m[1]), None)
         if not m or not m[3].endswith(exe.split('/')[-1]): continue
         addrs, names = syms(m[3])
-        i = bisect.bisect_right(addrs, ip) - 1
-        if i >= 0 and fn in names[i]: sel.append(ip)
-    out = subprocess.run(['addr2line', '-e', exe, '-i'] + ['%x' % a for a in sel[:20000]], capture_output=True, text=True).stdout.split('\n')
-    # with -i several lines per address: take the first (innermost)
-    res = subprocess.run(['addr2line', '-e', exe] + ['%x' % a for a in sel[:20000]], capture_output=True, text=True).stdout.split('\n')
+        off = offset_of(ip, m)   # (a PIE / shared library: link-time address)
+        i = bisect.bisect_right(addrs, off) - 1
+        if i >= 0 and fn in names[i]: sel.append(off)
+    # the first (innermost) line per address
+    res = subprocess.run(['addr2line', '-e', local(exe) if not os.path.exists(exe) else exe] + ['%x' % a for a in sel[:20000]], capture_output=True, text=True).stdout.split('\n')
     c2 = collections.Counter(l.split('/')[-1] for l in res if l)
     print('--- lines in', fn, len(sel))
     for k, v in c2.most_common(40): print('%6.2f%%  %s' % (100.0 * v / len(ips), k))

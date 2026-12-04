@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(BO3Recomp LANGUAGES C CXX)
+if(IOS)
+    enable_language(OBJCXX)
+endif()
 
 # Black Ops III (Xbox 360) static recompilation - Linux native build.
 #
@@ -25,9 +28,15 @@ endif()
 # CPU baseline. x86-64-v3 (AVX2, BMI2, MOVBE, FMA, LZCNT; Haswell / Zen and newer): every guest
 # load/store is a byte-swapped access, which MOVBE does in one instruction. FP contraction stays
 # off so float results match the PowerPC instructions. -DBO3_MARCH=sandybridge for older CPUs.
-if(ANDROID)
+if(IOS)
+    # iPhone (A12 and newer: ARMv8.3)
+    set(BO3_MARCH "armv8.2-a" CACHE STRING "-march value for the recompiled code and the runtime")
+elseif(ANDROID)
     # Android ARM64 (Cortex-A76/A55 class: Snapdragon 7xx/8xx)
     set(BO3_MARCH "armv8.2-a" CACHE STRING "-march value for the recompiled code and the runtime")
+elseif(WIN32)
+    # Windows: SSE4.2 baseline (no AVX needed); -DBO3_MARCH=x86-64-v3 for AVX2 CPUs
+    set(BO3_MARCH "x86-64-v2" CACHE STRING "-march value for the recompiled code and the runtime")
 else()
     set(BO3_MARCH "x86-64-v3" CACHE STRING "-march value for the recompiled code and the runtime")
 endif()
@@ -35,6 +44,8 @@ endif()
 set(XENONRECOMP_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/tools/XenonRecomp)
 set(SIMDE_INCLUDE ${XENONRECOMP_ROOT}/thirdparty/simde)
 
+set(BO3_BUILD_NUMBER 0 CACHE STRING "build number shown in the iOS bundle version (CI run number)")
+option(BO3_FAST_MEM "x86: guest memory accesses without volatile (experiment)" OFF)
 function(bo3_add_recomp_lib target ppc_dir)
     file(GLOB RECOMP_SOURCES CONFIGURE_DEPENDS ${ppc_dir}/ppc_recomp.*.cpp ${ppc_dir}/ppc_func_mapping.cpp)
     if(NOT RECOMP_SOURCES)
@@ -52,10 +63,15 @@ function(bo3_add_recomp_lib target ppc_dir)
         -Wno-unused-but-set-variable
         -Wno-switch                 # generated switches over guest values
     )
+    if(BO3_FAST_MEM)
+        target_compile_options(${target} PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/ppc_fastmem.h)
+    endif()
 endfunction()
 
-bo3_add_recomp_lib(BO3RecompLib_MP ${CMAKE_CURRENT_SOURCE_DIR}/ppc/mp)
-bo3_add_recomp_lib(BO3RecompLib_ZM ${CMAKE_CURRENT_SOURCE_DIR}/ppc/zm)
+# BO3_PPC_DIR: another folder of recompiled code (ppc/ by default; experiments such as the registers-as-locals variant use ppc_locals/)
+set(BO3_PPC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ppc CACHE PATH "folder with mp/ and zm/ made by XenonRecomp")
+bo3_add_recomp_lib(BO3RecompLib_MP ${BO3_PPC_DIR}/mp)
+bo3_add_recomp_lib(BO3RecompLib_ZM ${BO3_PPC_DIR}/zm)
 
 # ---------------------------------------------------------------------------------------
 # Third-party: SDL3 (window, input) and glslang (runtime GLSL -> SPIR-V), built static.
@@ -66,7 +82,19 @@ set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory(thirdparty/SDL3 EXCLUDE_FROM_ALL)
 
-set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+# spirv-opt inside glslang (the translated shaders are huge unoptimised SPIR-V: private-variable traffic for every instruction; optimised they are a fraction
+# of the size, which is what the Metal / driver compilers chew on). Needs thirdparty/glslang/External/spirv-tools (tools/fetch_deps.sh).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/glslang/External/spirv-tools/CMakeLists.txt)
+    set(ENABLE_OPT ON CACHE BOOL "" FORCE)
+    set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+    set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+    set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+    set(SPIRV_BUILD_FUZZER OFF CACHE BOOL "" FORCE)
+    set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+    set(SPIRV_TOOLS_BUILD_STATIC ON CACHE BOOL "" FORCE)
+else()
+    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+endif()
 set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
 set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
 set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
@@ -74,16 +102,43 @@ set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
 set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 add_subdirectory(thirdparty/glslang EXCLUDE_FROM_ALL)
+set(BO3_SPVOPT_INC ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/glslang/External/spirv-tools/include)
+if(ENABLE_OPT)
+    set(BO3_SPVOPT_LIBS SPIRV-Tools-opt SPIRV-Tools)
+    set(BO3_SPVOPT_DEF BO3_HAVE_SPIRV_OPT)
+else()
+    set(BO3_SPVOPT_LIBS "")
+    set(BO3_SPVOPT_DEF "")
+endif()
 
-find_package(Vulkan REQUIRED)
+if(NOT ANDROID AND NOT WIN32 AND NOT IOS)
+    find_package(Vulkan REQUIRED)
+endif()
 
 # ---------------------------------------------------------------------------------------
 # Runtime (host side of the port). Compiled once per executable because it uses that
 # executable's ppc_config.h (image/code layout for the function table).
 file(GLOB RUNTIME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gpu/*.cpp)
-list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "setup_jni\\.cpp$")   # Android installer library only (below)
+list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "setup_jni\\.cpp$")
+if(IOS)
+    list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/profiler\\.cpp$")   # (perf_event: Linux only; profiler_stub.cpp instead)
+    list(APPEND RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/ios_support.mm)
+else()
+    list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/profiler_stub\\.cpp$")
+endif()   # Android installer library only (below)
+if(NOT WIN32)
+    list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "(hostos|hostmem_win|http_win|net_win)\\.cpp$")
+else()
+    # Windows: net.cpp / rendezvous.cpp / dw_server.cpp run over hostnet.h (ws2_32); net_win.cpp (the old offline stubs) is not built
+    list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/net_win\\.cpp$")
+endif()
 # zstd decoder (the .zar disc images, runtime/src/zar.cpp), static on every platform (the Linux
 # AppImage needs only glibc): thirdparty/zstd (tools/fetch_deps.sh)
+# BO3_DEBUG_INFO_RENDERER: -DBO3_PROFILE_LINES=ON adds line tables to the renderer files (profile_report.py can then name source lines)
+option(BO3_PROFILE_LINES "line tables for renderer.cpp / texture_cache.cpp" OFF)
+if(BO3_PROFILE_LINES)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gpu/renderer.cpp ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gpu/texture_cache.cpp PROPERTIES COMPILE_OPTIONS -g1)
+endif()
 set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zstd/lib)
 if(NOT EXISTS ${ZSTD_ROOT}/zstd.h)
     message(FATAL_ERROR "zstd source not found in thirdparty/zstd: run tools/fetch_deps.sh")
@@ -93,22 +148,32 @@ add_library(zstd_static STATIC ${ZSTD_SOURCES})
 target_compile_definitions(zstd_static PRIVATE ZSTD_DISABLE_ASM)
 target_include_directories(zstd_static PUBLIC ${ZSTD_ROOT})
 set(ZSTD_LIB zstd_static)
-if(ANDROID)
-    # XenonUtils (xex loader) from source: the prebuilt libraries are the desktop's.
+if(ANDROID OR WIN32 OR IOS)
+    # XenonUtils (xex loader) from source: the prebuilt libraries are the Linux desktop's.
     set(XU ${XENONRECOMP_ROOT}/XenonUtils)
     set(XT ${XENONRECOMP_ROOT}/thirdparty)
     add_library(XenonUtilsAndroid STATIC ${XU}/disasm.cpp ${XU}/xex.cpp ${XU}/image.cpp ${XU}/xdbf_wrapper.cpp ${XU}/xex_patcher.cpp
         ${XU}/memory_mapped_file.cpp ${XT}/libmspack/libmspack/mspack/lzxd.c ${XT}/tiny-AES-c/aes.c ${XT}/disasm/disasm.c ${XT}/disasm/ppc-dis.c)
     target_compile_definitions(XenonUtilsAndroid PRIVATE NOMINMAX)
+    if(WIN32)
+        # XenonUtils includes <Windows.h> (MinGW's header is lowercase and the build is case sensitive)
+        file(WRITE ${CMAKE_BINARY_DIR}/shim/Windows.h "#include <windows.h>\n")
+        target_include_directories(XenonUtilsAndroid PRIVATE ${CMAKE_BINARY_DIR}/shim)
+    endif()
     target_include_directories(XenonUtilsAndroid PUBLIC ${XU} ${SIMDE_INCLUDE} ${XT}/disasm
         PRIVATE ${XT}/libmspack/libmspack/mspack ${XT}/tiny-AES-c ${XT}/TinySHA1)
     set(XENONUTILS_LIBS XenonUtilsAndroid)
+endif()
+if(ANDROID)
     # installer library: the first-run installation without the game, for com.bo3recomp.InstallerActivity
     # (the player picks disc image, Title Update and Compatibility Packs 1 and 2; runtime/src/setup_jni.cpp)
+    set(BO3_DEFAULT_SUPABASE_URL "" CACHE STRING "Supabase project URL compiled in as the default")
+    set(BO3_DEFAULT_SUPABASE_KEY "" CACHE STRING "Supabase publishable key compiled in as the default")
     add_library(bo3_setup SHARED ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/setup.cpp ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/zar.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/setup_jni.cpp)
     target_include_directories(bo3_setup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src ${XU} ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/SDL3/include)
     target_link_libraries(bo3_setup PRIVATE XenonUtilsAndroid zstd_static log z)
+    target_compile_definitions(bo3_setup PRIVATE BO3_DEFAULT_SUPABASE_URL="${BO3_DEFAULT_SUPABASE_URL}" BO3_DEFAULT_SUPABASE_KEY="${BO3_DEFAULT_SUPABASE_KEY}")
     # libadrenotools (BSD-2): loads Turnip (tools/build_turnip_android.sh) instead of the stock driver.
     # Its hook libraries go into the APK next to the game library.
     add_subdirectory(thirdparty/libadrenotools EXCLUDE_FROM_ALL)
@@ -118,6 +183,20 @@ if(ANDROID)
     set(AVUTIL_LIB ${FFMPEG_ANDROID}/lib/libavutil.so)
     if(NOT EXISTS ${AVCODEC_LIB})
         message(FATAL_ERROR "FFmpeg for Android not built: run tools/build_ffmpeg_android.sh")
+    endif()
+elseif(IOS)
+    # FFmpeg 7.1 (xma2 only), static, built for iOS arm64: tools/build_ffmpeg_ios.sh
+    set(AVCODEC_LIB ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ffmpeg-ios/lib/libavcodec.a)
+    set(AVUTIL_LIB ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ffmpeg-ios/lib/libavutil.a)
+    if(NOT EXISTS ${AVCODEC_LIB})
+        message(FATAL_ERROR "FFmpeg for iOS not built: run tools/build_ffmpeg_ios.sh")
+    endif()
+elseif(WIN32)
+    # FFmpeg 7.1 (xma2 only), static, cross-built for Windows: tools/build_ffmpeg_windows.sh
+    set(AVCODEC_LIB ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ffmpeg-windows/lib/libavcodec.a)
+    set(AVUTIL_LIB ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ffmpeg-windows/lib/libavutil.a bcrypt)
+    if(NOT EXISTS ${AVCODEC_LIB})
+        message(FATAL_ERROR "FFmpeg for Windows not built: run tools/build_ffmpeg_windows.sh")
     endif()
 else()
     set(XENONUTILS_LIBS
@@ -141,6 +220,9 @@ else()
     endif()
 endif()
 
+# public releases: leave out the assets made from the game (shader base packs, cover art)
+option(BO3_PUBLIC "Build for public distribution" OFF)
+
 function(bo3_add_game target lib kind)
     if(NOT TARGET ${lib})
         return()
@@ -149,10 +231,27 @@ function(bo3_add_game target lib kind)
     if(ANDROID)
         # loaded by SDL's Java activity (lib<target>.so, entry SDL_main)
         add_library(${target} SHARED ${RUNTIME_SOURCES} ${GAME_HOOKS})
+    elseif(IOS)
+        # one app holds both games: each is a framework (Frameworks/bo3_mp.framework, bo3_zm.framework) that the small
+        # executable "bo3" (tools/ios/launcher_main.c) loads, depending on Documents/mode.txt; its main() is the game's
+        add_library(${target} SHARED ${RUNTIME_SOURCES} ${GAME_HOOKS})
+        set_target_properties(${target} PROPERTIES FRAMEWORK TRUE
+            MACOSX_FRAMEWORK_IDENTIFIER com.bo3recomp.ios.game.${kind}
+            MACOSX_FRAMEWORK_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/tools/ios/Framework.plist.in
+            MACOSX_FRAMEWORK_BUNDLE_VERSION 1 MACOSX_FRAMEWORK_SHORT_VERSION_STRING 0.1)
     else()
         add_executable(${target} ${RUNTIME_SOURCES} ${GAME_HOOKS})
+        if(WIN32)
+            enable_language(RC)
+            target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/bo3.rc)
+        endif()
     endif()
     target_compile_definitions(${target} PRIVATE BO3_EXE_KIND="${kind}" VK_NO_PROTOTYPES)
+    # Windows / Linux desktop builds carry the shader base pack inside the executable (nothing to copy next to it; the pack is game data: private builds only)
+    if(NOT BO3_PUBLIC AND NOT ANDROID AND NOT IOS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/shaderbase/shaderbase_${kind}.pack)
+        target_compile_definitions(${target} PRIVATE BO3_PACK_FILE="${CMAKE_CURRENT_SOURCE_DIR}/assets/shaderbase/shaderbase_${kind}.pack")
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/assets.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/shaderbase/shaderbase_${kind}.pack)
+    endif()
     target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/volk/volk.c)
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src
@@ -162,7 +261,7 @@ function(bo3_add_game target lib kind)
         ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/glslang
         ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/volk
         ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/stb
-        $<$<BOOL:${ANDROID}>:${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/Vulkan-Headers/include>
+        $<$<OR:$<BOOL:${ANDROID}>,$<BOOL:${WIN32}>,$<BOOL:${IOS}>>:${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/Vulkan-Headers/include>
         ${Vulkan_INCLUDE_DIRS}
         ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ffmpeg-src)
     # online backend defaults of release builds (tools/make_release.sh); empty = none
@@ -170,12 +269,36 @@ function(bo3_add_game target lib kind)
     set(BO3_DEFAULT_SUPABASE_KEY "" CACHE STRING "Supabase publishable key compiled in as the default")
     target_compile_definitions(${target} PRIVATE BO3_DEFAULT_SUPABASE_URL="${BO3_DEFAULT_SUPABASE_URL}" BO3_DEFAULT_SUPABASE_KEY="${BO3_DEFAULT_SUPABASE_KEY}")
     target_compile_options(${target} PRIVATE -march=${BO3_MARCH} -ffp-contract=off -g -Wall -Wno-unused-function -Wno-missing-braces)
-    target_link_libraries(${target} PRIVATE ${lib} ${XENONUTILS_LIBS} SDL3::SDL3-static glslang::glslang
-        glslang::glslang-default-resource-limits glslang::SPIRV ${AVCODEC_LIB} ${AVUTIL_LIB} ${ZSTD_LIB} ${CMAKE_DL_LIBS})
+    if(WIN32)
+        # the recompiled functions are weak aliases: archive members that only define weak symbols are not pulled in
+        target_link_libraries(${target} PRIVATE -Wl,--whole-archive ${lib} -Wl,--no-whole-archive)
+    else()
+        target_link_libraries(${target} PRIVATE ${lib})
+    endif()
+    target_link_libraries(${target} PRIVATE ${XENONUTILS_LIBS} SDL3::SDL3-static glslang::glslang
+        glslang::glslang-default-resource-limits glslang::SPIRV ${BO3_SPVOPT_LIBS} ${AVCODEC_LIB} ${AVUTIL_LIB} ${ZSTD_LIB} ${CMAKE_DL_LIBS})
+    target_include_directories(${target} PRIVATE ${BO3_SPVOPT_INC})
+    target_compile_definitions(${target} PRIVATE ${BO3_SPVOPT_DEF})
+    if(WIN32)
+        target_compile_definitions(${lib} PUBLIC _WIN32_WINNT=0x0A00)
+    endif()
     if(ANDROID)
         target_compile_definitions(${target} PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
         target_link_libraries(${target} PRIVATE log android nativewindow adrenotools)
         add_dependencies(${target} main_hook file_redirect_hook gsl_alloc_hook hook_impl)
+    elseif(IOS)
+        target_compile_definitions(${target} PRIVATE VK_USE_PLATFORM_METAL_EXT)
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/apple_compat.h>)
+        target_link_libraries(${target} PRIVATE z "-framework Metal" "-framework Foundation" "-framework QuartzCore"
+            "-framework UIKit" "-framework IOSurface" "-framework CoreGraphics" "-framework CoreFoundation" "-framework IOKit"
+            "-framework UniformTypeIdentifiers" "-framework AudioToolbox" "-framework AVFoundation" "-framework CoreAudio"
+            "-framework CoreMotion" "-framework GameController" "-framework CoreHaptics" "-framework CoreVideo")
+    elseif(WIN32)
+        target_compile_definitions(${target} PRIVATE VK_USE_PLATFORM_WIN32_KHR WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/hostos.h>)
+        target_link_libraries(${target} PRIVATE winpthread ws2_32 bcrypt ole32 winmm imm32 version setupapi winhttp)
+        # recompiled guest code runs on host stacks: 16 MiB (the PE default is 1 MiB)
+        target_link_options(${target} PRIVATE -Wl,--stack,16777216 -Wl,--subsystem,console)
     else()
         target_link_libraries(${target} PRIVATE pthread)
         # portable release binaries: no dependency on the distribution's C++ runtime version
@@ -186,9 +309,67 @@ endfunction()
 bo3_add_game(bo3_mp BO3RecompLib_MP mp)
 bo3_add_game(bo3_zm BO3RecompLib_ZM zm)
 
+if(IOS)
+    # The app: a small executable that loads the game picked in Documents/mode.txt (Zombies by default) and calls its
+    # main(); the launcher screen of the game switches the mode (it ends the app: iOS cannot relaunch itself).
+    add_executable(bo3 MACOSX_BUNDLE ${CMAKE_CURRENT_SOURCE_DIR}/tools/ios/launcher_main.c)
+    # MoltenVK (Vulkan on Metal): the framework is bundled in Frameworks/ and loaded at start (gpu/vk.cpp)
+    set(MOLTENVK_FW ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/MoltenVK-ios/MoltenVK.framework)
+    if(NOT EXISTS ${MOLTENVK_FW}/MoltenVK)
+        message(FATAL_ERROR "MoltenVK for iOS not found: tools/fetch_moltenvk_ios.sh")
+    endif()
+    target_sources(bo3 PRIVATE ${MOLTENVK_FW}/MoltenVK ${MOLTENVK_FW}/Info.plist)
+    set_source_files_properties(${MOLTENVK_FW}/MoltenVK ${MOLTENVK_FW}/Info.plist PROPERTIES MACOSX_PACKAGE_LOCATION Frameworks/MoltenVK.framework)
+    # the shader base packs (assets/shaderbase, tools/make_shader_pack.py): bundle resources, read through SDL_GetBasePath
+    # the launcher's key art (assets/launcher/launcher_bg.png, the game's cover: private builds only): bundle root, read through SDL_GetBasePath
+    file(GLOB LAUNCHER_ART ${CMAKE_CURRENT_SOURCE_DIR}/assets/launcher/*.png)
+    file(GLOB SHADER_PACKS ${CMAKE_CURRENT_SOURCE_DIR}/assets/shaderbase/*.pack)
+    if(BO3_PUBLIC)
+        set(LAUNCHER_ART "")
+        set(SHADER_PACKS "")
+    endif()
+    foreach(art ${LAUNCHER_ART})
+        target_sources(bo3 PRIVATE ${art})
+        set_source_files_properties(${art} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    endforeach()
+    foreach(pk ${SHADER_PACKS})
+        target_sources(bo3 PRIVATE ${pk})
+        set_source_files_properties(${pk} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    endforeach()
+    # the main thread's stack (the guest's main thread runs on it)
+    target_link_options(bo3 PRIVATE -Wl,-stack_size,0x1000000)
+    set_target_properties(bo3 PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/tools/ios/Info.plist.in
+        MACOSX_BUNDLE_GUI_IDENTIFIER com.bo3recomp.ios.zombies   # (the id of the first, Zombies-only app: an update keeps its files)
+        MACOSX_BUNDLE_BUNDLE_NAME "Black Ops III"
+        MACOSX_BUNDLE_BUNDLE_VERSION 0.2.${BO3_BUILD_NUMBER} MACOSX_BUNDLE_SHORT_VERSION_STRING 0.2)
+    # the app icon (BO3 logo): PNGs at the bundle root, named in CFBundleIcons (tools/ios/Info.plist.in)
+    file(GLOB IOS_ICONS ${CMAKE_CURRENT_SOURCE_DIR}/assets/icon/ios/*.png)
+    foreach(ic ${IOS_ICONS})
+        target_sources(bo3 PRIVATE ${ic})
+        set_source_files_properties(${ic} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    endforeach()
+    # fonts for the installer screen (stb_truetype reads them from the bundle)
+    foreach(f font.ttf font-bold.ttf)
+        if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ios-fonts/${f})
+            target_sources(bo3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ios-fonts/${f})
+            set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ios-fonts/${f} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+        endif()
+    endforeach()
+    foreach(g bo3_mp bo3_zm)
+        if(TARGET ${g})
+            add_dependencies(bo3 ${g})
+            add_custom_command(TARGET bo3 POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_directory $<TARGET_BUNDLE_DIR:${g}> $<TARGET_BUNDLE_CONTENT_DIR:bo3>/Frameworks/${g}.framework)
+        endif()
+    endforeach()
+endif()
+
 # Offline shader translator test (no game code).
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT WIN32 AND NOT IOS)
 add_executable(shader_test tools/shader_test/shader_test.cpp runtime/src/gpu/shader_translator.cpp runtime/src/gpu/shader_compiler.cpp)
 target_include_directories(shader_test PRIVATE runtime/src runtime/xenia thirdparty/glslang)
-target_link_libraries(shader_test PRIVATE glslang::glslang glslang::glslang-default-resource-limits glslang::SPIRV)
+target_link_libraries(shader_test PRIVATE glslang::glslang glslang::glslang-default-resource-limits glslang::SPIRV ${BO3_SPVOPT_LIBS})
+target_include_directories(shader_test PRIVATE ${BO3_SPVOPT_INC})
+target_compile_definitions(shader_test PRIVATE ${BO3_SPVOPT_DEF})
 endif()

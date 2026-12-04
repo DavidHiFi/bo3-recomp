@@ -83,13 +83,20 @@ public class DriverActivity extends Activity {
         return n != null ? "Personalizado: " + n + " (tocá para cambiarlo)" : "Personalizado: elegir un .zip de Turnip / Mesa...";
     }
 
+    // the Adreno model the kernel reports ("adreno740"...), lower case; "" when it is not an Adreno
+    static String adreno() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/sys/class/kgsl/kgsl-3d0/gpu_model"))) {
+            String l = r.readLine();
+            return l == null ? "" : l.trim().toLowerCase(java.util.Locale.ROOT).replace(" ", "");
+        } catch (Exception e) { return ""; }
+    }
+
     void driverDialog() {
-        final String[] ids = { GpuSettings.AUTO, GpuSettings.TURNIP, GpuSettings.STOCK, GpuSettings.CUSTOM };
+        final String[] ids = { GpuSettings.AUTO, GpuSettings.TURNIP, GpuSettings.STOCK };
         String[] labels = {
             "Automático (recomendado)",
             "Turnip, incluido en la app (solo Adreno 6xx / 7xx / 8xx)",
-            "Driver del teléfono",
-            customLabel() };
+            "Driver del teléfono" };
         String cur = GpuSettings.choice(this);
         int sel = 0;
         for (int i = 0; i < ids.length; i++) if (ids[i].equals(cur)) sel = i;
@@ -105,21 +112,19 @@ public class DriverActivity extends Activity {
         } else {
             msg = "Se aplica la próxima vez que abras el juego.\n\n" + phone();
         }
+        // Snapdragon 8 Elite and other Adreno 8xx: the bundled Turnip was made for the 6xx / 7xx; a build made for the A8xx exists
+        if (adreno().startsWith("adreno8"))
+            msg += "\n\nTu GPU es una Adreno 8xx (Snapdragon 8 Elite y parecidos). Si el juego no muestra imagen o se rompe con el driver de siempre, "
+                + "probá un Turnip hecho para A8xx (por ejemplo \"Banners-Turnip\" de The412Banner en GitHub, versión A8xx): descargá el .zip y elegilo en \"Personalizado\".";
         final CheckBox upload = uploadBox();
         AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Driver de video")
             .setSingleChoiceItems(labels, pick[0], (dlg, which) -> {
                 pick[0] = which;
-                // a custom driver: pick the file (a .zip like the ones emulators use, or the .so)
-                if (which == 3) {
-                    Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                    it.addCategory(Intent.CATEGORY_OPENABLE);
-                    it.setType("*/*");
-                    startActivityForResult(it, 400);
-                }
             })
             .setPositiveButton(failed != null ? "Jugar" : "Guardar", (dlg, w) -> {
                 GpuSettings.set(this, ids[pick[0]]);
+                GpuSettings.setLadder(this, 0);   // (a choice of the player ends the automatic steps)
                 LogUpload.setConsent(this, upload.isChecked());
                 done(failed != null);
             })

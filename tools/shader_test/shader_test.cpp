@@ -30,6 +30,7 @@ int main(int argc, char** argv)
         {
             std::string out = std::string(argv[i]) + ".glsl";
             std::ofstream(out) << t.glsl;
+            std::ofstream(std::string(argv[i]) + ".spv", std::ios::binary).write(reinterpret_cast<const char*>(t.spirv.data()), t.spirv.size() * 4);
         }
     }
     printf("%d ok, %d failed\n", ok, fail);

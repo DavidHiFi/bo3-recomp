@@ -553,6 +553,7 @@ public class InstallerActivity extends Activity {
 
     // back to the game the player opened (Multiplayer or Zombies)
     void startGame() {
+        if ("launcher".equals(getIntent().getStringExtra("mode"))) { finish(); return; }   // back to the launcher
         Class<?> game = "mp".equals(getIntent().getStringExtra("mode")) ? MultiplayerActivity.class : ZombiesActivity.class;
         startActivity(new Intent(this, game));
         finish();

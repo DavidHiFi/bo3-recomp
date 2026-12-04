@@ -8,6 +8,8 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <unistd.h>
+#include <cstdlib>
 #include <mutex>
 
 using namespace json_mini;
@@ -234,8 +236,24 @@ bool AccountInit(const std::string& url, const std::string& key)
     s_url = url;
     s_key = key;
     Load();
+    // every launch: a way to switch (or sign in after "Ahora no")
+    bool known = s_skip || !s_refresh.empty();
+    // (the launcher app handles the account: its from_launcher file in the data folder skips this prompt)
+    if (known && !getenv("BO3_NO_ACCOUNT_PROMPT") && access("from_launcher", F_OK) != 0)
+    {
+        std::string who = s_skip ? "Sin cuenta online." : "Cuenta: " + s_username;
+        int c = UiChoice("BO3 Online", who, { s_skip ? "Continuar sin cuenta" : "Continuar", s_skip ? "Iniciar sesión" : "Cambiar de cuenta" });
+        if (c == 1)
+        {
+            s_skip = false;
+            s_username.clear();
+            s_refresh.clear();
+            s_token.clear();
+            Save();
+        }
+    }
     if (s_skip) return false;
-    if (Refresh()) { Log("account: \"%s\" signed in", s_username.c_str()); return true; }
+    if (!s_refresh.empty() && Refresh()) { Log("account: \"%s\" signed in", s_username.c_str()); return true; }
     for (;;)
     {
         int c = UiChoice("BO3 Online",
@@ -261,4 +279,20 @@ std::string AccountUsername()
 {
     std::lock_guard g(s_lock);
     return s_username;
+}
+
+bool AccountLauncherAction(int action, const std::string& url, const std::string& key)
+{
+    std::lock_guard g(s_lock);
+    s_url = url;
+    s_key = key;
+    s_username.clear(); s_refresh.clear(); s_token.clear(); s_skip = false;
+    Load();
+    bool ok = false;
+    if (action == 0) { s_skip = false; ok = SignIn(); }
+    else if (action == 1) { s_skip = false; ok = CreateAccount(); }
+    else if (action == 2) { remove(kFile); return true; }
+    else if (action == 3) { s_skip = true; ok = true; }
+    if (ok) Save();
+    return ok;
 }

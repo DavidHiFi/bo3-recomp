@@ -16,6 +16,14 @@
 
 extern uint8_t* g_base;
 
+// The 0xE0000000 physical view (4 KiB pages) starts at physical 0x1000 on POSIX hosts (Xenia's quirk).
+// Windows maps views at 64 KiB granularity only, so there the view has no offset.
+#ifdef _WIN32
+constexpr uint32_t kEViewSkew = 0;
+#else
+constexpr uint32_t kEViewSkew = 0x1000;
+#endif
+
 // Equality of two byte ranges, inlined (the hot per-draw comparisons of 64..128 bytes otherwise
 // call libc memcmp).
 inline bool FastEq(const void* a, const void* b, size_t n)
@@ -59,6 +67,7 @@ public:
     uint32_t SizeOf(uint32_t addr);                      // 0 if not an allocation start
     bool Contains(uint32_t addr) const { return addr >= m_begin && addr < m_end; }
     uint32_t Used() const { return m_used; }
+    template <class F> void ForEachAlloc(F fn) { std::lock_guard<std::mutex> g(m_mutex); for (auto& a : m_alloc) fn(a.first, a.second); }   // (diagnostics)
     const char* Name() const { return m_name; }
 
 private:

@@ -152,16 +152,78 @@ GUEST_IMPORT(KeQueryBasePriorityThread)
 // 6 hardware threads; on a PC it keeps 3 cores at 100% even with the frame rate capped (a laptop
 // heats up and slows down after a while), on a phone it takes CPU time from the threads doing the
 // work. After a quick run of them, sleep briefly instead. BO3_NO_SPIN_BACKOFF=1 disables it.
+// A cheap monotonic tick (rdtsc / the ARM virtual counter) and its frequency, for the spin detection below: a
+// steady_clock read is a vDSO call, and this runs on every failed poll.
+static inline uint64_t FastTicks()
+{
+#if defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+static uint64_t TicksPerUs()
+{
+    static const uint64_t t = [] {
+#if defined(__aarch64__)
+        uint64_t f;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+        return std::max<uint64_t>(f / 1000000, 1);
+#else
+        auto t0 = std::chrono::steady_clock::now();
+        uint64_t k0 = FastTicks();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(2000)) {}
+        uint64_t k1 = FastTicks();
+        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        return std::max<uint64_t>(uint64_t(double(k1 - k0) / us), 1);
+#endif
+    }();
+    return t;
+}
+
 static void SpinBackoff()
 {
     static const bool off = getenv("BO3_NO_SPIN_BACKOFF") != nullptr;
     if (off) return;
+    static const uint64_t window = TicksPerUs() * 200;
     thread_local uint32_t run = 0;
-    thread_local auto last = std::chrono::steady_clock::now();
-    auto now = std::chrono::steady_clock::now();
-    run = now - last < std::chrono::microseconds(200) ? run + 1 : 0;
+    thread_local uint64_t last = FastTicks();
+    uint64_t now = FastTicks();
+    run = now - last < window ? run + 1 : 0;
     last = now;
-    if (run > 16) { std::this_thread::sleep_for(std::chrono::microseconds(100)); last = std::chrono::steady_clock::now(); }
+    if (run > 16) { std::this_thread::sleep_for(std::chrono::microseconds(100)); last = FastTicks(); }
+}
+
+// Idle polling loops. The game's job workers sleep with `WaitForSingleObject(gate event, 1 ms)` on a manual-reset event that
+// is simply signalled, then look at the job queue: millions of immediate waits a second per worker (500k/s each,
+// measured) - on the console three dedicated hardware threads, here the whole CPU of a 2-core PC, taken from the threads
+// that do the work. A thread chaining waits that return at once with under 6 us between them is polling idle (real
+// work leaves longer gaps): after a run of them it sleeps, a little longer each time up to a cap, and starts over the
+// moment a gap shows it did something. The cost is up to the cap of extra latency picking up a new job.
+// BO3_NO_SPIN_THROTTLE=1 disables it; BO3_SPIN_CAP_US=<n> sets the longest sleep.
+static void SpinThrottle(uint64_t startTicks, uint64_t endTicks)
+{
+    static const bool off = getenv("BO3_NO_SPIN_THROTTLE") != nullptr;
+    if (off) return;
+    static const uint64_t tpu = TicksPerUs();
+    static const uint32_t cap = getenv("BO3_SPIN_CAP_US") ? uint32_t(atoi(getenv("BO3_SPIN_CAP_US")))
+                                                         : (std::thread::hardware_concurrency() <= 4 ? 250u : 100u);
+    thread_local uint64_t lastEnd = 0;
+    thread_local uint32_t run = 0, level = 0;
+    const bool immediate = endTicks - startTicks < 3 * tpu;
+    const bool tight = lastEnd && startTicks - lastEnd < 6 * tpu;
+    lastEnd = endTicks;
+    if (!immediate || !tight) { run = 0; level = 0; return; }
+    if (++run < 32) return;
+    run = 0;
+    uint32_t us = std::min<uint32_t>(20u << std::min<uint32_t>(level, 4u), cap);   // 20, 40, 80, 160, 320 -> cap
+    level++;
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+    lastEnd = FastTicks();
 }
 
 static void GuestYield()
@@ -180,7 +242,13 @@ struct WaitProf
     uint32_t key;
     const char* what;
     const PPCContext* ctx;
-    WaitProf(const PPCContext& c, const char* w) : t0(std::chrono::steady_clock::now()), key(uint32_t(c.lr)), what(w), ctx(&c) {}
+    // (the clock is only read when the profile / long-wait log is on: a clock_gettime per wait was 13% of a worker thread)
+    static bool Enabled()
+    {
+        static const bool on = getenv("BO3_WAIT_PROFILE") != nullptr || (getenv("BO3_LONG_WAIT") && atof(getenv("BO3_LONG_WAIT")) > 0);
+        return on;
+    }
+    WaitProf(const PPCContext& c, const char* w) : t0(Enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}), key(uint32_t(c.lr)), what(w), ctx(&c) {}
     ~WaitProf();
 };
 std::mutex s_wpLock;
@@ -553,7 +621,53 @@ GUEST_IMPORT(NtWaitForSingleObjectEx)
         if (gt && gt->id == tid && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > atof(bt) && n++ < 8)
             Log("wait 0x%X: %s", ARG(3), GuestBacktrace(ctx, 16).c_str());
     }
-    uint32_t st = WaitForObjects({ o }, false, GuestTimeoutToNs(ARG(6)), ARG(5) != 0);
+    auto tmo = GuestTimeoutToNs(ARG(6));
+    const uint64_t spinT0 = FastTicks();
+    uint32_t st = WaitForOne(o, tmo, ARG(5) != 0);
+    SpinThrottle(spinT0, FastTicks());
+    if (static const bool stats = getenv("BO3_WAIT_STATS") != nullptr; stats)
+    {
+        // diagnostics: what the waits look like (kind of timeout x outcome), logged every 5 s
+        static std::atomic<uint64_t> n[6][2];
+        static std::atomic<uint64_t> last{ 0 };
+        int kind = !tmo ? 0 : *tmo == 0 ? 1 : *tmo < 1000000 ? 2 : *tmo < 20000000 ? 3 : *tmo < 1000000000ull ? 4 : 5;
+        n[kind][st == STATUS_TIMEOUT ? 1 : 0]++;
+        if (kind == 3 && st != STATUS_TIMEOUT)
+        {
+            static std::mutex m;
+            static std::map<std::pair<uint32_t, uint32_t>, uint64_t> hot;   // (guest thread, caller) -> count
+            std::lock_guard lk(m);
+            hot[{ CurrentThread() ? CurrentThread()->id : 0u, uint32_t(ctx.lr) }]++;
+            static uint64_t lastDump = 0;
+            uint64_t nowS = uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            if (nowS >= lastDump + 10)
+            {
+                lastDump = nowS;
+                std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> v;
+                for (auto& [k2, c] : hot) v.push_back({ c, k2 });
+                std::sort(v.rbegin(), v.rend());
+                for (size_t i = 0; i < v.size() && i < 4; i++)
+                {
+                    auto ke = std::dynamic_pointer_cast<KEvent>(o);
+                    auto ks = std::dynamic_pointer_cast<KSemaphore>(o);
+                    Log("waitstats: hot immediate wait: status 0x%X t%u lr 0x%08X handle 0x%08X x%llu timeout %lld (100ns) %s %lld", st, v[i].second.first, v[i].second.second, ARG(3),
+                        (unsigned long long)v[i].first, ARG(6) ? (long long)GuestRead64(ARG(6)) : 0ll,
+                        ke ? (ke->manualReset ? "manual-reset event, signaled=" : "auto-reset event, signaled=") : ks ? "semaphore, count=" : "other, type=",
+                        ke ? (long long)ke->signaled : ks ? (long long)ks->count : (long long)int(o->type));
+                }
+                hot.clear();
+            }
+        }
+        uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        uint64_t l = last.load();
+        if (now >= l + 5 && last.compare_exchange_strong(l, now))
+        {
+            static const char* names[6] = { "infinite", "zero (poll)", "<1 ms", "<20 ms", "<1 s", ">=1 s" };
+            std::string line;
+            for (int k = 0; k < 6; k++) { char b[96]; snprintf(b, sizeof(b), " %s: %llu ok / %llu timeout;", names[k], (unsigned long long)n[k][0].exchange(0), (unsigned long long)n[k][1].exchange(0)); line += b; }
+            Log("waitstats (5 s):%s", line.c_str());
+        }
+    }
     if (st == STATUS_TIMEOUT && ARG(6) && GuestRead64(ARG(6)) == 0) SpinBackoff();   // a poll that found nothing
     if (static const double longMs = getenv("BO3_LONG_WAIT") ? atof(getenv("BO3_LONG_WAIT")) : 0; longMs > 0 &&
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wp.t0).count() > longMs)
@@ -570,7 +684,10 @@ GUEST_IMPORT(KeWaitForSingleObject)
     TraceWait(ctx, "KeWaitForSingleObject", ARG(3));
     auto o = ObjectFromGuest(ARG(3));
     WaitProf wp(ctx, "KeWaitForSingleObject");
-    RETURN(WaitForObjects({ o }, false, GuestTimeoutToNs(ARG(7)), ARG(6) != 0));
+    const uint64_t spinT0 = FastTicks();
+    uint32_t st = WaitForOne(o, GuestTimeoutToNs(ARG(7)), ARG(6) != 0);
+    SpinThrottle(spinT0, FastTicks());
+    RETURN(st);
 }
 
 GUEST_IMPORT(KeWaitForMultipleObjects)

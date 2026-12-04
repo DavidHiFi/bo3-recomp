@@ -57,6 +57,27 @@ public class VirtualPad extends View {
         new Handler(Looper.getMainLooper()).post(() -> { if (sView != null) sView.reload(); });
     }
 
+    // ---- extra settings, set from the launcher (file pad_extra.txt in the data folder: size= haptic= autohide=):
+    // global size of the controls, a short vibration when a button is pressed, fading out when idle
+    static float sizeMul = 1f;
+    static int haptic = 1;        // 0 off, 1 soft, 2 strong
+    static boolean autoHide = true;
+
+    static void loadExtra(Context c) {
+        sizeMul = 1f; haptic = 1; autoHide = true;
+        try {
+            for (String l : java.nio.file.Files.readAllLines(new java.io.File(Installer.dataDir(c), "pad_extra.txt").toPath(),
+                                                             java.nio.charset.StandardCharsets.UTF_8)) {
+                int eq = l.indexOf('=');
+                if (eq <= 0) continue;
+                String k = l.substring(0, eq).trim(), v = l.substring(eq + 1).trim();
+                if (k.equals("size")) sizeMul = Math.max(0.6f, Math.min(1.8f, Float.parseFloat(v)));
+                else if (k.equals("haptic")) haptic = Math.max(0, Math.min(2, Integer.parseInt(v)));
+                else if (k.equals("autohide")) autoHide = !v.equals("0");
+            }
+        } catch (Exception ignored) { }
+    }
+
     private static VirtualPad sView;
     private static boolean sWanted;   // what the options asked for (the editor shows it regardless)
 
@@ -67,9 +88,93 @@ public class VirtualPad extends View {
         final Activity act = (Activity) ctx;
         new Handler(Looper.getMainLooper()).post(() -> {
             sWanted = on;
+            watchGamepads(act);
             if (sView != null && sView.editing) return;   // applied when the editor closes
-            apply(act, on);
+            apply(act, on && !gamepadPresent());
         });
+    }
+
+    // ---- a physical controller hides the on-screen one (and its removal brings it back)
+    private static boolean sWatching;
+
+    // A real controller: not the phone's own devices (some report a gamepad class: Xiaomi's fingerprint
+    // sensor "uinput-fortsense" does) - it has the A and B buttons, or joystick sticks.
+    static boolean gamepadPresent() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+            if (dev == null || dev.isVirtual()) continue;
+            String n = String.valueOf(dev.getName()).toLowerCase();
+            if (n.contains("uinput") || n.contains("fpc") || n.contains("finger") || n.contains("goodix") || n.contains("gpio")
+                || n.contains("qpnp") || n.contains("snd-card") || n.contains("headset") || n.contains("touch")) continue;
+            int src = dev.getSources();
+            boolean pad = (src & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD;
+            boolean stick = (src & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                && dev.getMotionRange(android.view.MotionEvent.AXIS_X) != null;
+            boolean buttons = pad && dev.hasKeys(android.view.KeyEvent.KEYCODE_BUTTON_A, android.view.KeyEvent.KEYCODE_BUTTON_B)[0]
+                && dev.hasKeys(android.view.KeyEvent.KEYCODE_BUTTON_A, android.view.KeyEvent.KEYCODE_BUTTON_B)[1];
+            if (stick || buttons) return true;
+        }
+        return false;
+    }
+
+    private static void watchGamepads(final Activity act) {
+        if (sWatching) return;
+        sWatching = true;
+        android.hardware.input.InputManager im = (android.hardware.input.InputManager) act.getSystemService(Context.INPUT_SERVICE);
+        im.registerInputDeviceListener(new android.hardware.input.InputManager.InputDeviceListener() {
+            void changed() {
+                if (sView != null && sView.editing) return;
+                apply(act, sWanted && !gamepadPresent());
+            }
+            @Override public void onInputDeviceAdded(int id) { changed(); }
+            @Override public void onInputDeviceRemoved(int id) { changed(); }
+            @Override public void onInputDeviceChanged(int id) { changed(); }
+        }, new Handler(Looper.getMainLooper()));
+    }
+
+    // ---- fades out after IDLE_MS without a touch anywhere on the screen, back on the next one (the controls
+    // keep working while it is hidden: a touch on the jump button's spot shows it AND presses it)
+    static final long IDLE_MS = 5000;
+
+    // any touch on the screen (the activity's dispatchTouchEvent)
+    public static void touched() {
+        if (sView != null) sView.wake();
+    }
+
+    private long lastTouch = android.os.SystemClock.uptimeMillis();
+    private boolean faded;
+    private final Runnable idleCheck = new Runnable() {
+        @Override public void run() {
+            if (!isAttachedToWindow()) return;
+            boolean held = false;
+            for (Control c : controls) if (c.pointer >= 0) held = true;   // (a toggled-on button, like the ADS of the competitive layout, is not a finger on the screen: it must not keep the pad from fading)
+            if (autoHide && !faded && !editing && !held && android.os.SystemClock.uptimeMillis() - lastTouch > IDLE_MS) {
+                faded = true;
+                animate().alpha(0f).setDuration(700).start();
+            }
+            ui.postDelayed(this, 500);
+        }
+    };
+
+    void wake() {
+        if (!autoHide && !faded) return;
+        lastTouch = android.os.SystemClock.uptimeMillis();
+        if (faded) {
+            faded = false;
+            animate().cancel();
+            animate().alpha(1f).setDuration(120).start();
+        }
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        lastTouch = android.os.SystemClock.uptimeMillis();
+        ui.postDelayed(idleCheck, 500);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        ui.removeCallbacks(idleCheck);
     }
 
     private static void apply(Activity act, boolean on) {
@@ -87,6 +192,7 @@ public class VirtualPad extends View {
     // Opens the layout editor (main thread).
     static void edit(Activity act) {
         apply(act, true);
+        sView.wake();
         sView.editing = true;
         sView.selected = null;
         sView.release();
@@ -131,7 +237,7 @@ public class VirtualPad extends View {
             float ddx = x - cx, ddy = y - cy;
             return ddx * ddx + ddy * ddy <= (r * m) * (r * m);
         }
-        void applyScale() { r = baseR * scale; pw = basePw * scale; ph = basePh * scale; if (pill()) r = ph / 2; }
+        void applyScale() { float k = scale * sizeMul; r = baseR * k; pw = basePw * k; ph = basePh * k; if (pill()) r = ph / 2; }
     }
 
     private final List<Control> controls = new ArrayList<>();
@@ -159,6 +265,7 @@ public class VirtualPad extends View {
 
     void reload() {
         Context c = getContext();
+        loadExtra(c);
         layout = layoutChoice(c);
         sens = SENS[sensChoice(c)];
         alpha = OPACITY[opacityChoice(c)];
@@ -264,9 +371,9 @@ public class VirtualPad extends View {
                 c.cx = Float.parseFloat(v[0]) * w;
                 c.cy = Float.parseFloat(v[1]) * h;
                 c.scale = Math.max(0.5f, Math.min(2.2f, Float.parseFloat(v[2])));
-                c.applyScale();
             } catch (NumberFormatException ignored) { }
         }
+        for (Control c : controls) c.applyScale();   // (with the global size)
     }
 
     private Control byId(String id) {
@@ -472,6 +579,34 @@ public class VirtualPad extends View {
         nativeLook(ddx * k, ddy * k);
     }
 
+    // fire buttons: the right fire, the aim-and-fire one and the left fire trigger
+    private static boolean isFire(Control c) {
+        return c.kind == K_FIRE || c.kind == K_ADSFIRE || "lfire".equals(c.id);
+    }
+
+    // pulses for as long as a finger holds a fire button (held or slid to aim), like a weapon firing
+    private void startBuzz(final Control c) {
+        buzz();
+        final int pointer = c.pointer;
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (c.pointer != pointer || c.pointer < 0 || editing) return;
+                buzz();
+                ui.postDelayed(this, 85);
+            }
+        }, 85);
+    }
+
+    // a short vibration for a pressed control (settings: off / soft / strong)
+    private void buzz() {
+        if (haptic == 0 || editing) return;
+        try {
+            android.os.Vibrator v = getContext().getSystemService(android.os.Vibrator.class);
+            if (v != null && v.hasVibrator())
+                v.vibrate(android.os.VibrationEffect.createOneShot(haptic == 2 ? 28 : 12, haptic == 2 ? 255 : 110));
+        } catch (Throwable ignored) { }
+    }
+
     private boolean adsOn() {
         for (Control c : controls) if (((c.kind == K_TRIGGER && c.bit == 0) || c.kind == K_ADSFIRE) && c.pressed()) return true;
         return false;
@@ -498,6 +633,7 @@ public class VirtualPad extends View {
                     break;
                 }
                 c.pointer = e.getPointerId(idx);
+                if (isFire(c)) startBuzz(c);   // (only the fire buttons vibrate)
                 c.downAt = android.os.SystemClock.uptimeMillis();
                 c.holdUntil = 0;
                 c.lastX = x; c.lastY = y;

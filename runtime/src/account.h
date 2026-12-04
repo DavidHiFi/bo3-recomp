@@ -8,3 +8,6 @@
 bool AccountInit(const std::string& url, const std::string& key);   // signed in (asks the first time)
 std::string AccountToken();      // a valid access token, "" when signed out
 std::string AccountUsername();   // "" when signed out
+// The launcher's account screens (desktop): 0 sign in, 1 create an account, 2 sign out, 3 play without an account.
+// Writes account.txt like the game's own prompt. true = done.
+bool AccountLauncherAction(int action, const std::string& url, const std::string& key);

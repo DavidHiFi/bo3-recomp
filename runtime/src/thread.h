@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <functional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -38,11 +39,16 @@ struct GuestThread : KObject
 
     std::thread host;
     pthread_t pthread = 0;                   // (host thread, for diagnostics)
+    std::string name;                        // SetThreadName from the game (diagnostics)
+    uint64_t cpuPrevNs = 0;                  // ThreadCpuReport
+    void* osHandle = nullptr;                // Windows: a handle of the host thread (CPU times)
     std::atomic<uint64_t> sampledRip{ 0 };   // ThreadSampleAll
     std::atomic<uint32_t> waitingCs{ 0 };    // critical section being entered (diagnostics)
     std::atomic<const void*> waitingObj{ nullptr };   // KObject waited for (diagnostics)
 };
 
+// Diagnostics (status log, every few seconds): CPU use of the process and of every guest thread since the last call, in % of one core.
+void ThreadCpuReport();
 // Diagnostics: log every guest thread's host instruction pointer and guest backtrace.
 void ThreadSampleAll(const char* why);
 // CPU placement by thread name (calling thread): BO3_BIG_THREADS / BO3_LITTLE_THREADS = comma-separated

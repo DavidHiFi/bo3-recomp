@@ -48,3 +48,17 @@ tools/cache/
 Raft Recomp/
 Forest Recomp/
 phone-backup-*/
+assets/shaderbase/*.pack
+shaderdump/
+
+# the launcher key art is the game's own cover: private builds only
+assets/launcher/
+
+# local builds, logs and dumps
+build-*/
+*.log
+log_p.txt
+stats.txt
+bo3_profile*.txt
+__pycache__/
+--list/

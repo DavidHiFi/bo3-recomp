@@ -1,0 +1,35 @@
+# Does the runtime compile for iOS arm64? A Mac-less way to find the missing pieces of the iOS
+# port (docs/ios-port.md). Syntax check only: nothing is linked, signed or run.
+name: iOS compile check
+on:
+  workflow_dispatch:   # (manual only: a push per change used up the macOS minutes of the month)
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    continue-on-error: true   # informational while the port is being started
+    steps:
+      - uses: actions/checkout@v4
+      - name: Third-party headers (pinned like tools/fetch_deps.sh)
+        run: |
+          mkdir -p thirdparty
+          clone() { git clone -q --filter=blob:none "$2" "$1" && git -C "$1" checkout -q "$3"; }
+          clone thirdparty/SDL3 https://github.com/libsdl-org/SDL.git a8589a8
+          clone thirdparty/glslang https://github.com/KhronosGroup/glslang.git 83f75db
+          clone thirdparty/Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers.git 88487f6
+          clone thirdparty/volk https://github.com/zeux/volk.git b8f91c0
+          clone thirdparty/stb https://github.com/nothings/stb.git 9600522
+          curl -sL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz | tar xz -C thirdparty && mv thirdparty/zstd-1.5.7 thirdparty/zstd
+          curl -sL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz | tar xJ -C "$RUNNER_TEMP"
+          mkdir -p thirdparty/ffmpeg-src && cp -r "$RUNNER_TEMP"/ffmpeg-7.1.1/libavcodec "$RUNNER_TEMP"/ffmpeg-7.1.1/libavutil thirdparty/ffmpeg-src/
+          printf '#define AV_HAVE_BIGENDIAN 0\n#define AV_HAVE_FAST_UNALIGNED 1\n' > thirdparty/ffmpeg-src/libavutil/avconfig.h
+          mkdir -p tools && git clone -q --recursive https://github.com/hedge-dev/XenonRecomp.git tools/XenonRecomp
+          git -C tools/XenonRecomp checkout -q ddd128b && git -C tools/XenonRecomp submodule update -q --init --recursive
+      - name: Compile the runtime for iOS arm64 (syntax only)
+        run: tools/ios_compile_check.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-check-errors
+          path: ios_check_errors.txt

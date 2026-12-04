@@ -255,3 +255,21 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_bo3recomp_Installer_unzipFd(JNIEnv
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_bo3recomp_Installer_unzipBytes(JNIEnv*, jclass) { return jlong(s_unzipBytes.load()); }
+
+// com.bo3recomp.LogUpload.defaultConfig for the launcher (main process, which loads only this library):
+// the online backend compiled into this build, the same one the game libraries carry (xam.cpp)
+#ifndef BO3_DEFAULT_SUPABASE_URL
+#define BO3_DEFAULT_SUPABASE_URL ""
+#endif
+#ifndef BO3_DEFAULT_SUPABASE_KEY
+#define BO3_DEFAULT_SUPABASE_KEY ""
+#endif
+extern "C" JNIEXPORT jstring JNICALL Java_com_bo3recomp_LogUpload_defaultConfig(JNIEnv* env, jclass, jstring key)
+{
+    const char* k = env->GetStringUTFChars(key, nullptr);
+    std::string kk = k ? k : "", v;
+    if (k) env->ReleaseStringUTFChars(key, k);
+    if (kk == "supabase_url") v = BO3_DEFAULT_SUPABASE_URL;
+    else if (kk == "supabase_key") v = BO3_DEFAULT_SUPABASE_KEY;
+    return env->NewStringUTF(v.c_str());
+}

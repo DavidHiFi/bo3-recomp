@@ -9,6 +9,7 @@
 //   user name[64], session key[24], hash magic[3], hash[4]
 // The game skips decrypting it when it already starts with the magic (sub_827B5F08), so it goes
 // in plain; the session key is ours (the lobby connection will use it).
+#include <atomic>
 #include "dw_server.h"
 #include "json_mini.h"
 #include "log.h"
@@ -120,7 +121,7 @@ HttpLocalResponse HttpLocalHandle(const HttpLocalRequest& req)
 //   plain message = [u8 type][payload]: 1 task reply, 2 ?, 3 u32, 4 login done (u64 user id,
 //   typed byte buffer), 5 push (sub_827AEA68).
 #include <thread>
-#include <unistd.h>
+#include "hostnet.h"
 
 namespace
 {
@@ -137,7 +138,7 @@ std::string Frame(uint8_t type, const std::string& payload)
 void Send(int fd, const std::string& d)
 {
     size_t off = 0;
-    while (off < d.size()) { ssize_t n = write(fd, d.data() + off, d.size() - off); if (n <= 0) return; off += size_t(n); }
+    while (off < d.size()) { ssize_t n = HostWrite(fd, d.data() + off, d.size() - off); if (n <= 0) return; off += size_t(n); }
 }
 
 std::string Hex(const char* p, size_t n, size_t max = 256)
@@ -712,19 +713,28 @@ std::string DwService(uint8_t service, uint8_t task, const std::string& body)
         return TaskReply(task, 0, 1, w.b);
     }
     Log("dw: service %u task %u (%zu bytes) -> not implemented, ok/no results", service, task, body.size() - 3);
+    // BO3_DW_DUMP=<dir>: every unhandled call's body goes to <dir>/dw_<service>_<task>_<n>.bin (finding where the game reports
+    // kills / rounds for an online ranking: play a match, then look at the biggest files)
+    if (const char* dd = getenv("BO3_DW_DUMP"))
+    {
+        static std::atomic<int> n{ 0 };
+        char path[512];
+        snprintf(path, sizeof(path), "%s/dw_%u_%u_%03d.bin", dd, service, task, n++);
+        if (FILE* f = fopen(path, "wb")) { fwrite(body.data(), 1, body.size(), f); fclose(f); }
+    }
     return TaskReply(task, 0);
 }
 
 void DwLobbyAccept(int fd)
 {
     std::thread([fd] {
-        pthread_setname_np(pthread_self(), "dw-lobby");
+        HostThreadName("dw-lobby");
         std::string in;
         char buf[8192];
         bool authed = false;
         for (;;)
         {
-            ssize_t n = read(fd, buf, sizeof(buf));
+            ssize_t n = HostRead(fd, buf, sizeof(buf));
             if (n <= 0) break;
             in.append(buf, size_t(n));
             // frames: the 8-byte header first (size field 0xC8), then [size][flag][body]
@@ -773,6 +783,6 @@ void DwLobbyAccept(int fd)
             }
         }
         Log("dw: lobby connection closed");
-        close(fd);
+        HostClose(fd);
     }).detach();
 }

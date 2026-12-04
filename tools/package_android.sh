@@ -12,7 +12,13 @@ OUT="$ROOT/build-android/apk"
 rm -rf "$OUT" && mkdir -p "$OUT/res" "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/lib/arm64-v8a"
 
 "$BT/aapt2" compile --dir "$ROOT/android/res" -o "$OUT/res/res.zip"
-"$BT/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest "$ROOT/android/AndroidManifest.xml" \
+# BO3_PUBLIC=1 (public releases): without the assets made from the game
+# the shader base packs (assets/shaderbase/*.pack, tools/make_shader_pack.py) go into the APK's assets
+ASSETS=()
+[ -z "$BO3_PUBLIC" ] && [ -n "$(ls "$ROOT/assets/shaderbase"/*.pack 2>/dev/null)" ] && ASSETS=(-A "$ROOT/assets/shaderbase")
+# the launcher's key art (assets/launcher/launcher_bg.png: not in git, private builds only)
+[ -z "$BO3_PUBLIC" ] && [ -f "$ROOT/assets/launcher/launcher_bg.png" ] && ASSETS+=(-A "$ROOT/assets/launcher")
+"$BT/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest "$ROOT/android/AndroidManifest.xml" "${ASSETS[@]}" \
     --min-sdk-version 29 --target-sdk-version 35 --java "$OUT/gen" "$OUT/res/res.zip"
 mapfile -d '' SRCS < <(find "$ROOT/android/src" "$OUT/gen" -name '*.java' -print0)
 javac --release 17 -nowarn -classpath "$JAR" -d "$OUT/classes" "${SRCS[@]}" 2>&1 | grep -v "^Note:" || true

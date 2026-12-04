@@ -1,0 +1,75 @@
+# Builds the unsigned iOS app (.ipa) with both games (Zombies and Multiplayer). Manual run (Actions > iOS build > Run workflow).
+# Needs ppc/zm/ and ppc/mp/ (the recompiled game code, generated from the player's own copy) committed in this
+# private repository. Install the .ipa with Sideloadly / AltStore (they sign it with your Apple ID).
+name: iOS build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Third-party sources (pinned like tools/fetch_deps.sh)
+        run: |
+          mkdir -p thirdparty
+          clone() { git clone -q --filter=blob:none "$2" "$1" && git -C "$1" checkout -q "$3"; }
+          clone thirdparty/SDL3 https://github.com/libsdl-org/SDL.git a8589a8
+          clone thirdparty/glslang https://github.com/KhronosGroup/glslang.git 83f75db
+          clone thirdparty/Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers.git 88487f6
+          clone thirdparty/volk https://github.com/zeux/volk.git b8f91c0
+          clone thirdparty/stb https://github.com/nothings/stb.git 9600522
+          curl -sL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz | tar xz -C thirdparty && mv thirdparty/zstd-1.5.7 thirdparty/zstd
+          git clone -q --recursive https://github.com/hedge-dev/XenonRecomp.git tools/XenonRecomp
+          git -C tools/XenonRecomp checkout -q ddd128b && git -C tools/XenonRecomp submodule update -q --init --recursive
+          # glslang's spirv-opt (the translated shaders are optimised before the driver / Metal sees them): spirv-tools + headers at glslang's known_good commits
+          clone thirdparty/glslang/External/spirv-tools https://github.com/KhronosGroup/SPIRV-Tools.git ef96ed763b43b59b33b31b362f09a02b729fa1c9
+          clone thirdparty/glslang/External/spirv-tools/external/spirv-headers https://github.com/KhronosGroup/SPIRV-Headers.git 496543121ce6419f23d6fa5d7194ba66c36212d2
+          mkdir -p thirdparty/ios-fonts && curl -sL https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 | tar xj -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP"/dejavu-fonts-ttf-2.37/ttf/DejaVuSans.ttf thirdparty/ios-fonts/font.ttf
+          cp "$RUNNER_TEMP"/dejavu-fonts-ttf-2.37/ttf/DejaVuSans-Bold.ttf thirdparty/ios-fonts/font-bold.ttf
+      - name: FFmpeg (xma2 only) for iOS
+        uses: actions/cache@v4
+        id: ffcache
+        with:
+          path: thirdparty/ffmpeg-ios
+          key: ffmpeg-ios-7.1.1-${{ hashFiles('tools/build_ffmpeg_ios.sh') }}
+      - run: tools/build_ffmpeg_ios.sh
+        if: steps.ffcache.outputs.cache-hit != 'true'
+      - name: FFmpeg headers for the runtime + MoltenVK
+        run: |
+          mkdir -p thirdparty/ffmpeg-src && cp -R thirdparty/ffmpeg-ios/include/* thirdparty/ffmpeg-src/
+          tools/fetch_moltenvk_ios.sh
+      - name: Mach-O has no symbol aliases
+        run: |
+          tools/ios_patch_ppc.sh ppc/zm
+          tools/ios_patch_ppc.sh ppc/mp
+      - name: ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-ios-app-${{ github.run_id }}
+          restore-keys: |
+            ccache-ios-app-
+            ccache-ios-zm-
+      - name: Configure
+        run: |
+          brew install ccache ninja >/dev/null
+          ccache --max-size=2G
+          cmake -S . -B build-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DBO3_PUBLIC=ON -DBO3_BUILD_NUMBER=${{ github.run_number }} -DBO3_DEFAULT_SUPABASE_URL="${{ secrets.SUPABASE_URL }}" -DBO3_DEFAULT_SUPABASE_KEY="${{ secrets.SUPABASE_KEY }}" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+      - name: Build (the recompiled game code takes a long time the first time)
+        run: cmake --build build-ios --target bo3 -- -j3
+      - name: Package the .ipa
+        run: |
+          mkdir -p Payload && cp -R build-ios/bo3.app Payload/ && zip -qr BO3-Recomp-0.2-build${{ github.run_number }}.ipa Payload
+          ls -la *.ipa; ls build-ios/bo3.app/Frameworks
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bo3-ipa
+          path: BO3-Recomp-0.2-build${{ github.run_number }}.ipa

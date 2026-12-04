@@ -10,6 +10,8 @@
 // then writes the outputs (position transform to host NDC, colours, depth).
 #include "shader_translator.h"
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstdarg>
@@ -18,6 +20,7 @@
 
 #include "xenia/gpu/ucode.h"
 
+bool CompileGlslStage(int stageIndex, const std::string& glsl, std::vector<uint32_t>& spirv, std::string& error);   // (shader_compiler.cpp)
 using namespace xe::gpu;
 using namespace xe::gpu::ucode;
 
@@ -36,6 +39,7 @@ std::string Fmt(const char* fmt, ...)
     return buf;
 }
 
+static uint32_t s_texSlotsK[3] = { 32, 32, 32 };   // 2D / 3D / cube
 static uint32_t s_texSlots = 32;   // (ShaderTranslatorSetTexSlots)
 static bool s_vsStores = true, s_psStores = true;   // vertex / fragment shaders may write storage buffers (memexport)
 
@@ -46,11 +50,71 @@ struct Translator
     uint32_t dwords;
     std::string out;
     TranslatedShader result;
+    // Vertex fetch specialised per format: every fetch of a shader names its format, sign and normalisation as constants, so instead of calling the
+    // generic vfetch() (a switch over fifteen formats and its unpacking helpers, which each driver has to inline and fold for every fetch - slow on
+    // Metal / Mali) the shader gets one small function per (format, signed, normalised, no-zero) with only that case in it.
+    std::map<std::string, int> vfIds;
+    std::string vfSpec;
+    static std::string VfComp(const std::string& w, int off, int width, bool sgn, bool norm, bool noZero)
+    {
+        if (sgn)
+        {
+            std::string iv = Fmt("float(bitfieldExtract(int(%s), %d, %d))", w.c_str(), off, width);
+            if (!norm) return iv;
+            const double sc = double((1u << (width - 1)) - 1u) + (noZero ? 0.5 : 0.0);
+            return noZero ? Fmt("((%s + 0.5) / %.9g)", iv.c_str(), sc) : Fmt("max(%s / %.9g, -1.0)", iv.c_str(), sc);
+        }
+        std::string uv = Fmt("float(bitfieldExtract(%s, %d, %d))", w.c_str(), off, width);
+        return norm ? Fmt("(%s / %.9g)", uv.c_str(), double((1ull << width) - 1)) : uv;
+    }
+    std::string VfetchFn(uint32_t fmt, bool sgn, bool norm, bool noZero)
+    {
+        const std::string key = Fmt("%u/%d/%d/%d", fmt, int(sgn), int(norm), int(noZero));
+        auto it = vfIds.find(key);
+        if (it != vfIds.end()) return Fmt("vfSP%d", it->second);
+        const int id = int(vfIds.size());
+        vfIds[key] = id;
+        auto C = [&](const char* w, int off, int width) { return VfComp(w, off, width, sgn, norm, noZero); };
+        auto F = [&](const char* w) { return std::string("uintBitsToFloat(") + w + ")"; };
+        int words = 1;
+        std::string v = "vec4(0.0, 0.0, 0.0, 1.0)", post;
+        switch (fmt)
+        {
+        case 6:  v = "vec4(" + C("w0", 0, 8) + ", " + C("w0", 8, 8) + ", " + C("w0", 16, 8) + ", " + C("w0", 24, 8) + ")"; break;
+        case 7:  v = "vec4(" + C("w0", 0, 10) + ", " + C("w0", 10, 10) + ", " + C("w0", 20, 10) + ", " + C("w0", 30, 2) + ")"; break;
+        case 16: v = "vec4(" + C("w0", 0, 11) + ", " + C("w0", 11, 11) + ", " + C("w0", 22, 10) + ", 1.0)"; break;
+        case 17: v = "vec4(" + C("w0", 0, 10) + ", " + C("w0", 10, 11) + ", " + C("w0", 21, 11) + ", 1.0)"; break;
+        case 25: v = "vec4(" + C("w0", 0, 16) + ", " + C("w0", 16, 16) + ", 0.0, 1.0)"; break;
+        case 26: words = 2; v = "vec4(" + C("w0", 0, 16) + ", " + C("w0", 16, 16) + ", " + C("w1", 0, 16) + ", " + C("w1", 16, 16) + ")"; break;
+        case 31: v = "vec4(unpackHalf2x16(w0), 0.0, 1.0)"; break;
+        case 32: words = 2; v = "vec4(unpackHalf2x16(w0), unpackHalf2x16(w1))"; break;
+        case 33: v = sgn ? "vec4(float(int(w0)), 0.0, 0.0, 1.0)" : "vec4(float(w0), 0.0, 0.0, 1.0)"; break;
+        case 34: words = 2; v = sgn ? "vec4(float(int(w0)), float(int(w1)), 0.0, 1.0)" : "vec4(float(w0), float(w1), 0.0, 1.0)"; break;
+        case 35: words = 4; v = sgn ? "vec4(ivec4(uvec4(w0, w1, w2, w3)))" : "vec4(uvec4(w0, w1, w2, w3))"; break;
+        case 36: v = "vec4(" + F("w0") + ", 0.0, 0.0, 1.0)"; break;
+        case 37: words = 2; v = "vec4(" + F("w0") + ", " + F("w1") + ", 0.0, 1.0)"; break;
+        case 38: words = 4; v = "vec4(" + F("w0") + ", " + F("w1") + ", " + F("w2") + ", " + F("w3") + ")"; break;
+        case 57: words = 3; v = "vec4(" + F("w0") + ", " + F("w1") + ", " + F("w2") + ", 1.0)"; break;
+        default: break;
+        }
+        if ((fmt == 33 || fmt == 34 || fmt == 35) && norm) post = sgn ? "    v *= 1.0 / 2147483647.0;\n" : "    v *= 1.0 / 4294967295.0;\n";
+        std::string f = Fmt("vec4 vfSP%d(uint fc, int index, uint stride, int offset, float expScale) {\n", id);
+        f += "    uint d0 = fetchDword(fc * 2u), d1 = fetchDword(fc * 2u + 1u);\n    uint base = d0 >> 2;\n    uint e = d1 & 3u;\n"
+             "    uint a = base + uint(index) * stride + uint(offset);\n";
+        for (int i = 0; i < words; i++)
+            f += i == 0 ? "    uint w0 = swapE(MEMR((a) & 0x7FFFFFFu), e);\n" : Fmt("    uint w%d = swapE(MEMR((a + %du) & 0x7FFFFFFu), e);\n", i, i);
+        f += "    vec4 v = " + v + ";\n" + post + "    return v * expScale;\n}\n";
+        vfSpec += f;
+        return Fmt("vfSP%d", id);
+    }
     // last full vertex fetch (for mini fetches)
     uint32_t lastVfetchConst = 0, lastVfetchSrc = 0, lastVfetchSrcSwz = 0, lastVfetchStride = 0;
     bool lastVfetchRounded = false;
 
     void L(const std::string& s) { out += "        "; out += s; out += '\n'; }
+    // A line only needed when some instruction reads the previous scalar result (ps): marked with \x01, kept or dropped at the end (RemovePsLines)
+    bool psRead = false;
+    void LPs(const std::string& s) { out += "        \x01"; out += s; out += '\n'; }
 
     // ---------------------------------------------------------------- operands
 
@@ -76,9 +140,9 @@ struct Translator
 
     std::string ConstReg(uint32_t reg, bool addressed, bool a0Relative) const
     {
-        if (!addressed) { constChunks |= 1ull << ((reg >> 2) & 63); return Fmt("c[%u]", reg); }
+        if (!addressed) { constChunks |= 1ull << ((reg >> 2) & 63); return Fmt("cc(%uu)", reg); }
         relativeConsts = true;
-        return Fmt("c[clamp(int(%u) + %s, 0, 255)]", reg, a0Relative ? "a0" : "aL");
+        return Fmt("cc(uint(clamp(int(%u) + %s, 0, 255)))", reg, a0Relative ? "a0" : "aL");
     }
 
     // memexport: the constants an eA write reads hold the stream (base address, count, format).
@@ -177,7 +241,7 @@ struct Translator
         {
         case AluVectorOpcode::kAdd: v = A() + " + " + B(); break;
         case AluVectorOpcode::kMul: v = "xmul(" + A() + ", " + B() + ")"; break;
-        case AluVectorOpcode::kMax: v = "max(" + A() + ", " + B() + ")"; break;
+        case AluVectorOpcode::kMax: { std::string a = A(), b = B(); v = a == b ? a : "max(" + a + ", " + b + ")"; break; }   // (max(x, x) is the Xenos MOV: just x)
         case AluVectorOpcode::kMin: v = "min(" + A() + ", " + B() + ")"; break;
         case AluVectorOpcode::kSeq: v = "vec4(equal(" + A() + ", " + B() + "))"; break;
         case AluVectorOpcode::kSgt: v = "vec4(greaterThan(" + A() + ", " + B() + "))"; break;
@@ -246,18 +310,19 @@ struct Translator
         auto sa = [&] { return ScalarOperand(in, 0); };
         auto sb = [&] { return ScalarOperand(in, 1); };
         std::string s;
-        bool setsP0FromScalar = false, scalarKill = false, setsA0FromScalar = false;
+        bool setsP0FromScalar = false, scalarKill = false, setsA0FromScalar = false, usesPs = false;
         switch (sop)
         {
         case AluScalarOpcode::kAdds: s = sa() + " + " + sb(); break;
-        case AluScalarOpcode::kAddsPrev: s = sa() + " + ps"; break;
+        case AluScalarOpcode::kAddsPrev: usesPs = true; s = sa() + " + ps"; break;
         case AluScalarOpcode::kMuls: s = "xmul1(" + sa() + ", " + sb() + ")"; break;
-        case AluScalarOpcode::kMulsPrev: s = "xmul1(" + sa() + ", ps)"; break;
+        case AluScalarOpcode::kMulsPrev: usesPs = true; s = "xmul1(" + sa() + ", ps)"; break;
         case AluScalarOpcode::kMulsPrev2:
+            usesPs = true;
             L("sA = " + sa() + "; sB = " + sb() + ";");
             s = "(ps == -3.402823466e38 || isinf(ps) || isnan(ps) || isinf(sB) || isnan(sB) || sB <= 0.0) ? -3.402823466e38 : xmul1(sA, ps)";
             break;
-        case AluScalarOpcode::kMaxs: s = "max(" + sa() + ", " + sb() + ")"; break;
+        case AluScalarOpcode::kMaxs: { std::string a = sa(), b = sb(); s = a == b ? a : "max(" + a + ", " + b + ")"; break; }
         case AluScalarOpcode::kMins: s = "min(" + sa() + ", " + sb() + ")"; break;
         case AluScalarOpcode::kSeqs: s = "(" + sa() + " == 0.0) ? 1.0 : 0.0"; break;
         case AluScalarOpcode::kSgts: s = "(" + sa() + " > 0.0) ? 1.0 : 0.0"; break;
@@ -288,7 +353,7 @@ struct Translator
             s = "max(sA, sB)";
             break;
         case AluScalarOpcode::kSubs: s = sa() + " - " + sb(); break;
-        case AluScalarOpcode::kSubsPrev: s = sa() + " - ps"; break;
+        case AluScalarOpcode::kSubsPrev: usesPs = true; s = sa() + " - ps"; break;
         case AluScalarOpcode::kSetpEq: L("sA = " + sa() + ";"); L("p0n = sA == 0.0;"); s = "p0n ? 0.0 : 1.0"; setsP0FromScalar = true; break;
         case AluScalarOpcode::kSetpNe: L("sA = " + sa() + ";"); L("p0n = sA != 0.0;"); s = "p0n ? 0.0 : 1.0"; setsP0FromScalar = true; break;
         case AluScalarOpcode::kSetpGt: L("sA = " + sa() + ";"); L("p0n = sA > 0.0;"); s = "p0n ? 0.0 : 1.0"; setsP0FromScalar = true; break;
@@ -311,16 +376,19 @@ struct Translator
         case AluScalarOpcode::kSubsc1: s = ScalarConstOperand(in) + " - " + ScalarTempOperand(in); break;
         case AluScalarOpcode::kSin: s = "sin(" + sa() + ")"; break;
         case AluScalarOpcode::kCos: s = "cos(" + sa() + ")"; break;
-        case AluScalarOpcode::kRetainPrev: s = "ps"; break;
+        case AluScalarOpcode::kRetainPrev: usesPs = true; s = "ps"; break;
         default: s = "0.0"; break;
         }
         if (in.scalar_clamp()) s = "clamp(" + s + ", 0.0, 1.0)";
-        L("sres = " + s + ";");
+        // (the scalar result is only used by the writes below, the kills and the next instruction's "previous scalar": without any of them the line is dead)
+        const bool sresNeeded = in.GetScalarOpResultWriteMask() != 0 || scalarKill;
+        if (sresNeeded) { L("sres = " + s + ";"); if (usesPs) psRead = true; }
+        else LPs("sres = " + s + ";");
 
         // Commit: predicate / address register / previous scalar.
         if (setsP0FromVector || setsP0FromScalar) L("p0 = p0n;");
         if (in.vector_opcode() == AluVectorOpcode::kMaxA || setsA0FromScalar) L("a0 = a0n;");
-        L("ps = sres;");
+        LPs("ps = sres;");
 
         // Writes.
         uint32_t vmask = in.GetVectorOpResultWriteMask(), smask = in.GetScalarOpResultWriteMask();
@@ -436,9 +504,11 @@ struct Translator
             if (!vertexIndex) f |= 2;
         }
         float expScale = std::ldexp(1.0f, in.exp_adjust());
-        std::string value = Fmt("vfetch(%u, %s, %u, %d, %u, %d, %d, %d, %.9g)", fc, idx.c_str(), stride, in.offset(),
-                                fmt, in.is_signed() ? 1 : 0, in.is_normalized() ? 1 : 0,
-                                in.signed_rf_mode() == xenos::SignedRepeatingFractionMode::kNoZero ? 1 : 0, expScale);
+        static const bool generic = getenv("BO3_VFETCH_GENERIC") != nullptr;   // (the old generic function, to compare)
+        const bool noZero = in.signed_rf_mode() == xenos::SignedRepeatingFractionMode::kNoZero;
+        std::string value = generic ? Fmt("vfetch(%u, %s, %u, %d, %u, %d, %d, %d, %.9g)", fc, idx.c_str(), stride, in.offset(),
+                                          fmt, in.is_signed() ? 1 : 0, in.is_normalized() ? 1 : 0, noZero ? 1 : 0, expScale)
+                                  : Fmt("%s(%u, %s, %u, %d, %.9g)", VfetchFn(fmt, in.is_signed(), in.is_normalized(), noZero).c_str(), fc, idx.c_str(), stride, in.offset(), expScale);
         FetchDest(in.dest(), in.is_dest_relative(), in.dest_swizzle(), value);
         if (in.is_predicated()) L("}");
     }
@@ -463,6 +533,7 @@ struct Translator
             if (in.has_mag_filter()) result.texMag[t] = uint8_t(in.mag_filter());
             if (in.has_min_filter()) result.texMin[t] = uint8_t(in.min_filter());
             std::string lod = in.use_register_lod() ? "tlod" : ps ? "-1000.0" : "0.0";
+            const bool implicitLod = lod == "-1000.0";   // (pixel shaders without a register LOD)
             float bias = in.lod_bias();
             std::string value;
             bool denorm = in.unnormalized_coordinates();
@@ -475,21 +546,26 @@ struct Translator
                 if (off[i] == 0) return comp(i);
                 return denorm ? Fmt("(%s + %.6g)", comp(i).c_str(), off[i]) : Fmt("(%s + %.6g / %s)", comp(i).c_str(), off[i], size);
             };
-            std::string ts = Fmt("tsize(%u)", t), ts3 = Fmt("vec3(textureSize(tex3D[%u], 0))", t % s_texSlots);
+            std::string ts = Fmt("tsize(%u)", t), ts3 = Fmt("vec3(textureSize(tex3D[%u], 0))", t % s_texSlotsK[1]);
             switch (dim)
             {
             case xenos::FetchOpDimension::k1D:
-                value = Fmt("tfetch2D(%u, vec2(%s, 0.5), %d, %s, %.6g)", t, oc(0, (ts + ".x").c_str()).c_str(), denorm ? 1 : 0, lod.c_str(), bias);
+                value = implicitLod ? Fmt("tfetch2DI(%u, vec2(%s, 0.5), %d, %.6g)", t, oc(0, (ts + ".x").c_str()).c_str(), denorm ? 1 : 0, bias)
+                                    : Fmt("tfetch2DL(%u, vec2(%s, 0.5), %d, %s, %.6g)", t, oc(0, (ts + ".x").c_str()).c_str(), denorm ? 1 : 0, lod.c_str(), bias);
                 break;
             case xenos::FetchOpDimension::k2D:
-                value = Fmt("tfetch2D(%u, vec2(%s, %s), %d, %s, %.6g)", t, oc(0, (ts + ".x").c_str()).c_str(), oc(1, (ts + ".y").c_str()).c_str(), denorm ? 1 : 0, lod.c_str(), bias);
+                value = implicitLod ? Fmt("tfetch2DI(%u, vec2(%s, %s), %d, %.6g)", t, oc(0, (ts + ".x").c_str()).c_str(), oc(1, (ts + ".y").c_str()).c_str(), denorm ? 1 : 0, bias)
+                                    : Fmt("tfetch2DL(%u, vec2(%s, %s), %d, %s, %.6g)", t, oc(0, (ts + ".x").c_str()).c_str(), oc(1, (ts + ".y").c_str()).c_str(), denorm ? 1 : 0, lod.c_str(), bias);
                 break;
             case xenos::FetchOpDimension::k3DOrStacked:
-                value = Fmt("tfetch3D(%u, vec3(%s, %s, %s), %d, %s, %.6g)", t, oc(0, (ts3 + ".x").c_str()).c_str(), oc(1, (ts3 + ".y").c_str()).c_str(),
-                            oc(2, (ts3 + ".z").c_str()).c_str(), denorm ? 1 : 0, lod.c_str(), bias);
+                value = implicitLod ? Fmt("tfetch3DI(%u, vec3(%s, %s, %s), %d, %.6g)", t, oc(0, (ts3 + ".x").c_str()).c_str(), oc(1, (ts3 + ".y").c_str()).c_str(),
+                                          oc(2, (ts3 + ".z").c_str()).c_str(), denorm ? 1 : 0, bias)
+                                    : Fmt("tfetch3DL(%u, vec3(%s, %s, %s), %d, %s, %.6g)", t, oc(0, (ts3 + ".x").c_str()).c_str(), oc(1, (ts3 + ".y").c_str()).c_str(),
+                                          oc(2, (ts3 + ".z").c_str()).c_str(), denorm ? 1 : 0, lod.c_str(), bias);
                 break;
             case xenos::FetchOpDimension::kCube:
-                value = Fmt("tfetchCube(%u, vec3(%s, %s, %s), %s, %.6g)", t, comp(0).c_str(), comp(1).c_str(), comp(2).c_str(), lod.c_str(), bias);
+                value = implicitLod ? Fmt("tfetchCubeI(%u, vec3(%s, %s, %s), %.6g)", t, comp(0).c_str(), comp(1).c_str(), comp(2).c_str(), bias)
+                                    : Fmt("tfetchCube(%u, vec3(%s, %s, %s), %s, %.6g)", t, comp(0).c_str(), comp(1).c_str(), comp(2).c_str(), lod.c_str(), bias);
                 break;
             }
             FetchDest(in.dest(), in.is_dest_relative(), in.dest_swizzle(), value);
@@ -541,7 +617,7 @@ struct Translator
 
     std::string BoolTest(uint32_t boolAddress, bool condition)
     {
-        return Fmt("(((boolc[%u][%u] >> %u) & 1u) %s 0u)", boolAddress / 128, (boolAddress / 32) & 3, boolAddress & 31, condition ? "!=" : "==");
+        return Fmt("(((bcv(%uu)[%u] >> %u) & 1u) %s 0u)", boolAddress / 128, (boolAddress / 32) & 3, boolAddress & 31, condition ? "!=" : "==");
     }
 
     void Run()
@@ -571,13 +647,38 @@ struct Translator
         // backward jumps; drivers optimize it much worse (BO3_SHADER_STATE_MACHINE=1 forces it).
         bool structured = getenv("BO3_SHADER_STATE_MACHINE") == nullptr;
         size_t reach = cf.size();   // (instructions after an unconditional end that nothing jumps over are unreachable)
+        // Sequencer loops (loop_start ... loop_end) that nest properly, with only exec blocks inside and no jumps / calls
+        // anywhere in the program, are emitted as do { } while loops instead of the pc state machine (BO3's HUD glow
+        // is two loops of 11 turns: through the state machine it cost an Adreno 650 32 ms a frame). BO3_SHADER_NO_LOOPS=1 turns it off.
+        std::vector<int> loopMate(cf.size(), -1);   // loop_start <-> loop_end
+        bool structLoops = false;
+        {
+            static const bool off = getenv("BO3_SHADER_NO_LOOPS") != nullptr;
+            bool any = false, bad = off;
+            std::vector<size_t> open;
+            for (size_t i = 0; i < cf.size() && !bad; i++)
+            {
+                auto op = cf[i].opcode();
+                if (op == ControlFlowOpcode::kLoopStart) { open.push_back(i); any = true; }
+                else if (op == ControlFlowOpcode::kLoopEnd)
+                {
+                    if (open.empty()) { bad = true; break; }
+                    size_t st = open.back(); open.pop_back();
+                    if (cf[st].loop_start.address() != i + 1 || cf[i].loop_end.address() != st + 1) { bad = true; break; }
+                    loopMate[st] = int(i); loopMate[i] = int(st);
+                }
+                else if (op == ControlFlowOpcode::kCondJmp || op == ControlFlowOpcode::kCondCall || op == ControlFlowOpcode::kReturn) bad = true;
+                else if (!open.empty() && DoesControlFlowOpcodeEndShader(op)) bad = true;   // (a shader end inside a loop)
+            }
+            structLoops = any && !bad && open.empty();
+        }
         {
             uint32_t maxTarget = 0;
             for (size_t i = 0; i < cf.size(); i++)
             {
                 auto op = cf[i].opcode();
-                if (op == ControlFlowOpcode::kLoopStart || op == ControlFlowOpcode::kLoopEnd || op == ControlFlowOpcode::kCondCall)
-                    structured = false;
+                if ((op == ControlFlowOpcode::kLoopStart || op == ControlFlowOpcode::kLoopEnd) && !structLoops) structured = false;
+                if (op == ControlFlowOpcode::kCondCall) structured = false;
                 if (op == ControlFlowOpcode::kCondJmp)
                 {
                     uint32_t t = cf[i].cond_jmp.address();
@@ -586,6 +687,28 @@ struct Translator
                 }
                 if (op == ControlFlowOpcode::kExecEnd && maxTarget <= i) { reach = i + 1; break; }
             }
+        }
+        if (!structured && getenv("BO3_SHADER_STATS"))
+        {
+            // diagnostics: why a program goes through the pc state machine (drivers optimize it badly, worst on Mali)
+            uint32_t ls = 0, le = 0, calls = 0, back = 0, fwd = 0, ends = 0;
+            for (size_t i = 0; i < cf.size() && i < reach + 8; i++)
+            {
+                auto op = cf[i].opcode();
+                if (op == ControlFlowOpcode::kLoopStart) ls++;
+                else if (op == ControlFlowOpcode::kLoopEnd) le++;
+                else if (op == ControlFlowOpcode::kCondCall) calls++;
+                else if (op == ControlFlowOpcode::kCondJmp) { if (cf[i].cond_jmp.address() <= i) back++; else fwd++; }
+            }
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < dwords; i++) h = (h ^ code[i]) * 1099511628211ull;
+            for (size_t i = 0; i < cf.size() && i < reach + 8; i++)
+            {
+                if (cf[i].opcode() == ControlFlowOpcode::kLoopStart) fprintf(stderr, "shader stats:   cf %zu loop_start address %u id %u\n", i, uint32_t(cf[i].loop_start.address()), uint32_t(cf[i].loop_start.loop_id()));
+                if (cf[i].opcode() == ControlFlowOpcode::kLoopEnd) fprintf(stderr, "shader stats:   cf %zu loop_end address %u predicated_break %d\n", i, uint32_t(cf[i].loop_end.address()), int(cf[i].loop_end.is_predicated_break()));
+            }
+            static std::atomic<uint32_t> n{ 0 };
+            if (n++ < 400) fprintf(stderr, "shader stats: state machine %s fnv %016llx cf %zu loop_start %u loop_end %u calls %u back_jumps %u fwd_jumps %u\n", ps ? "ps" : "vs", (unsigned long long)h, cf.size(), ls, le, calls, back, fwd);
         }
         if (structured)
         {
@@ -633,6 +756,25 @@ struct Translator
                     if (DoesControlFlowOpcodeEndShader(c.opcode()) && i + 1 < reach) L("return;");
                     close();
                     break;
+                case ControlFlowOpcode::kLoopStart:
+                {
+                    // (the state machine's semantics: count = low byte, aL from bits 8-15, step = signed bits 16-23)
+                    uint32_t id = c.loop_start.loop_id();
+                    L(Fmt("{ uint lc%zu = lcv(%uu)[%u]; int lcnt%zu = int(lc%zu & 0xFFu); int lstep%zu = bitfieldExtract(int(lc%zu), 16, 8); int lsave%zu = aL;",
+                          i, id / 4, id % 4, i, i, i, i, i));
+                    L(Fmt("  aL = int((lc%zu >> 8) & 0xFFu);", i));
+                    L(Fmt("  if (lcnt%zu != 0) { do {", i));
+                    break;
+                }
+                case ControlFlowOpcode::kLoopEnd:
+                {
+                    size_t st = size_t(loopMate[i]);
+                    std::string brk = c.loop_end.is_predicated_break() ? Fmt("p0 == %s", c.loop_end.condition() ? "true" : "false") : "false";
+                    L(Fmt("  lcnt%zu--; aL += lstep%zu;", st, st));
+                    L(Fmt("  } while (lcnt%zu > 0 && !(%s)); }", st, brk.c_str()));
+                    L(Fmt("  aL = lsave%zu; }", st));
+                    break;
+                }
                 case ControlFlowOpcode::kCondJmp:
                 {
                     std::string cond = c.cond_jmp.is_unconditional() ? "true" :
@@ -692,7 +834,7 @@ struct Translator
             case ControlFlowOpcode::kLoopStart:
             {
                 uint32_t id = c.loop_start.loop_id();
-                L(Fmt("{ uint lc = loopc[%u][%u];", id / 4, id % 4));
+                L(Fmt("{ uint lc = lcv(%uu)[%u];", id / 4, id % 4));
                 L("  if (loopDepth < 4) { aLStack[loopDepth] = aL; loopCount[loopDepth] = int(lc & 0xFFu);");
                 L("    loopStep[loopDepth] = bitfieldExtract(int(lc), 16, 8);");
                 L("    aL = int((lc >> 8) & 0xFFu);");
@@ -755,12 +897,28 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [44
 // Guest physical memory (512 MiB). Every index is masked to it: Xenos addresses are 29-bit
 // physical, and a garbage fetch constant must not fault the host GPU.
 layout(set = 0, binding = 0, std430) MEM_QUALIFIER buffer GuestMemory { uint mem[]; };
+#ifdef MEM_TEXELS
+layout(set = 0, binding = 3) uniform utextureBuffer memT;
+#define MEMR(i) texelFetch(memT, int(i)).x
+#else
+#define MEMR(i) mem[i]
+#endif
+#ifdef CONST_RING
+// One uniform buffer over the whole constants ring, bound once: a draw's block starts at drawInfo.x (in uvec4s) of its
+// stage's push constants, so no descriptor changes between draws. Block: c[256], fetch[48], bool[2], loop[8].
+#ifdef CONST_RING_SSBO
+layout(set = 0, binding = BINDING_STATE, std430) readonly buffer StageState { uvec4 ring[]; };
+#else
+layout(set = 0, binding = BINDING_STATE, std140) uniform StageState { uvec4 ring[RING_VEC4]; };
+#endif
+#else
 layout(set = 0, binding = BINDING_STATE, std140) uniform StageState {
     vec4 c[256];
     uvec4 fetchc[48];
     uvec4 boolc[2];
     uvec4 loopc[8];
 };
+#endif
 // per-draw values: push constants (vertex stage at 0, pixel stage at 64)
 layout(push_constant) uniform DrawConsts {
     layout(offset = PUSH_OFFSET) vec4 ndcScale;
@@ -778,16 +936,29 @@ bool p0 = false, p0n = false, killv = false;
 float ps = 0.0, sres = 0.0, sA = 0.0, sB = 0.0, tlod = 0.0;
 vec4 vres = vec4(0.0), vA = vec4(0.0), vB = vec4(0.0), fres = vec4(0.0), dummy = vec4(0.0);
 
-uint fetchDword(uint i) { return fetchc[i >> 2][i & 3u]; }
+#ifdef CONST_RING
+vec4 cc(uint i) { return uintBitsToFloat(ring[drawInfo.x + i]); }
+uvec4 fcv(uint k) { return ring[drawInfo.x + 256u + k]; }
+uvec4 bcv(uint k) { return ring[drawInfo.x + 304u + k]; }
+uvec4 lcv(uint k) { return ring[drawInfo.x + 306u + k]; }
+#else
+vec4 cc(uint i) { return c[i]; }
+uvec4 fcv(uint k) { return fetchc[k]; }
+uvec4 bcv(uint k) { return boolc[k]; }
+uvec4 lcv(uint k) { return loopc[k]; }
+#endif
+uint fetchDword(uint i) { return fcv(i >> 2)[i & 3u]; }
 
 // ---- memory export (Xenia's semantics). eA holds integers in float mantissas (2^23 bias):
 // x = base address in dwords (bits 30-31 = 01), y = base index, z = format, w = element count.
 vec4 eA = vec4(0.0);
 vec4 eM[5];
 uint mxSwap(uint v, uint e) {
-    if (e == 1u) return ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
-    if (e == 2u) return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
-    if (e == 3u) return (v >> 16) | (v << 16);
+    // bitfield insert / extract instead of shift-and-mask chains: Intel's Windows driver (UHD 600) miscompiles the
+    // classic byte-swap expression (0x5A5A1234 came out as 0x34121234 - broken geometry and textures)
+    if (e == 1u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 8, 8), v, 8, 8), bitfieldExtract(v, 24, 8), 16, 8), v >> 16, 24, 8);
+    if (e == 2u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 24, 8), bitfieldExtract(v, 16, 8), 8, 8), bitfieldExtract(v, 8, 8), 16, 8), v, 24, 8);
+    if (e == 3u) return bitfieldInsert(v >> 16, v, 16, 16);
     return v;
 }
 uint mxPack(float v, bool sgn, bool integer, uint bits) {
@@ -835,18 +1006,32 @@ void memExport(uint k, vec4 v) {
 #ifdef XLITE
 float xmul1(float a, float b) { return a * b; }
 vec4 xmul(vec4 a, vec4 b) { return a * b; }
-#else
+#elif defined(XMUL_EXACT)
 float xmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }
 vec4 xmul(vec4 a, vec4 b) {
     return mix(a * b, vec4(0.0), bvec4(uvec4(equal(a, vec4(0.0))) | uvec4(equal(b, vec4(0.0)))));
 }
+#else
+// (the only products that differ from a plain multiply are 0 * inf / 0 * nan, which are NaN there: a NaN product becomes 0 - one multiply, one
+// test and one select instead of two compares, an or and a select; a NaN times a non-zero value is 0 here instead of NaN, which only hides a bad pixel)
+float xmul1(float a, float b) { float m = a * b; return isnan(m) ? 0.0 : m; }
+vec4 xmul(vec4 a, vec4 b) { vec4 m = a * b; return mix(m, vec4(0.0), isnan(m)); }
 #endif
 float xdot4(vec4 a, vec4 b) { vec4 m = xmul(a, b); return (m.x + m.y) + (m.z + m.w); }
+#ifdef XLITE
+// (light shaders: clamped to finite values with min / max, no isinf tests - those need the exact inf the float-controls mode keeps)
+float xlogc(float a) { return max(log2(a), -3.402823466e38); }
+float xrcpc(float a) { return clamp(1.0 / a, -3.402823466e38, 3.402823466e38); }
+float xrcpf(float a) { float v = 1.0 / a; return abs(v) > 3.402823466e38 ? 0.0 : v; }
+float xrsqc(float a) { return min(inversesqrt(a), 3.402823466e38); }
+float xrsqf(float a) { float v = inversesqrt(a); return v > 3.402823466e38 ? 0.0 : v; }
+#else
 float xlogc(float a) { float l = log2(a); return isinf(l) && l < 0.0 ? -3.402823466e38 : l; }
 float xrcpc(float a) { float v = 1.0 / a; return isinf(v) ? (v > 0.0 ? 3.402823466e38 : -3.402823466e38) : v; }
 float xrcpf(float a) { float v = 1.0 / a; return isinf(v) ? 0.0 : v; }
 float xrsqc(float a) { float v = inversesqrt(a); return isinf(v) ? 3.402823466e38 : v; }
 float xrsqf(float a) { float v = inversesqrt(a); return isinf(v) ? 0.0 : v; }
+#endif
 
 // CUBE: src0 = (z, z, x, y) and src1 = (y, x, z, z) in the usual usage; result = (tc, sc, 2*ma, face).
 vec4 xcube(vec4 a, vec4 b) {
@@ -861,9 +1046,12 @@ vec4 xcube(vec4 a, vec4 b) {
 }
 
 uint swapE(uint v, uint e) {
-    if (e == 1u) return ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
-    if (e == 2u) return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
-    if (e == 3u) return (v >> 16) | (v << 16);
+    // bitfield insert / extract instead of shift-and-mask chains: Intel's Windows driver (UHD 600) miscompiles the
+    // classic byte-swap expression (0x5A5A1234 came out as 0x34121234 - broken geometry and textures)
+    // (e == 2, a full 32-bit swap, is what nearly every guest buffer uses: tested first)
+    if (e == 2u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 24, 8), bitfieldExtract(v, 16, 8), 8, 8), bitfieldExtract(v, 8, 8), 16, 8), v, 24, 8);
+    if (e == 1u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 8, 8), v, 8, 8), bitfieldExtract(v, 24, 8), 16, 8), v >> 16, 24, 8);
+    if (e == 3u) return bitfieldInsert(v >> 16, v, 16, 16);
     return v;
 }
 
@@ -889,7 +1077,7 @@ vec4 vfetch(uint fc, int index, uint stride, int offset, uint fmt, int isSigned,
     uint e = d1 & 3u;
     uint a = base + uint(index) * stride + uint(offset);
     vec4 v = vec4(0.0, 0.0, 0.0, 1.0);
-    uint w0 = swapE(mem[(a) & 0x7FFFFFFu], e);
+    uint w0 = swapE(MEMR((a) & 0x7FFFFFFu), e);
     switch (fmt) {
     case 6u:  v = vec4(unpackComp(w0, 0u, 8u, isSigned, normalized, noZero), unpackComp(w0, 8u, 8u, isSigned, normalized, noZero),
                        unpackComp(w0, 16u, 8u, isSigned, normalized, noZero), unpackComp(w0, 24u, 8u, isSigned, normalized, noZero)); break;
@@ -900,27 +1088,27 @@ vec4 vfetch(uint fc, int index, uint stride, int offset, uint fmt, int isSigned,
     case 17u: v = vec4(unpackComp(w0, 0u, 10u, isSigned, normalized, noZero), unpackComp(w0, 10u, 11u, isSigned, normalized, noZero),
                        unpackComp(w0, 21u, 11u, isSigned, normalized, noZero), 1.0); break;
     case 25u: v = vec4(unpackComp(w0, 0u, 16u, isSigned, normalized, noZero), unpackComp(w0, 16u, 16u, isSigned, normalized, noZero), 0.0, 1.0); break;
-    case 26u: { uint w1 = swapE(mem[(a + 1u) & 0x7FFFFFFu], e);
+    case 26u: { uint w1 = swapE(MEMR((a + 1u) & 0x7FFFFFFu), e);
                 v = vec4(unpackComp(w0, 0u, 16u, isSigned, normalized, noZero), unpackComp(w0, 16u, 16u, isSigned, normalized, noZero),
                          unpackComp(w1, 0u, 16u, isSigned, normalized, noZero), unpackComp(w1, 16u, 16u, isSigned, normalized, noZero)); break; }
     case 31u: v = vec4(unpackHalf2x16(w0), 0.0, 1.0); break;
-    case 32u: { uint w1 = swapE(mem[(a + 1u) & 0x7FFFFFFu], e); v = vec4(unpackHalf2x16(w0), unpackHalf2x16(w1)); break; }
+    case 32u: { uint w1 = swapE(MEMR((a + 1u) & 0x7FFFFFFu), e); v = vec4(unpackHalf2x16(w0), unpackHalf2x16(w1)); break; }
     case 33u: v = vec4(isSigned != 0 ? float(int(w0)) : float(w0), 0.0, 0.0, 1.0); break;
-    case 34u: { uint w1 = swapE(mem[(a + 1u) & 0x7FFFFFFu], e);
+    case 34u: { uint w1 = swapE(MEMR((a + 1u) & 0x7FFFFFFu), e);
                 v = isSigned != 0 ? vec4(float(int(w0)), float(int(w1)), 0.0, 1.0) : vec4(float(w0), float(w1), 0.0, 1.0); break; }
-    case 35u: { uvec4 w = uvec4(w0, swapE(mem[(a + 1u) & 0x7FFFFFFu], e), swapE(mem[(a + 2u) & 0x7FFFFFFu], e), swapE(mem[(a + 3u) & 0x7FFFFFFu], e));
+    case 35u: { uvec4 w = uvec4(w0, swapE(MEMR((a + 1u) & 0x7FFFFFFu), e), swapE(MEMR((a + 2u) & 0x7FFFFFFu), e), swapE(MEMR((a + 3u) & 0x7FFFFFFu), e));
                 v = isSigned != 0 ? vec4(ivec4(w)) : vec4(w); break; }
     case 36u: v = vec4(uintBitsToFloat(w0), 0.0, 0.0, 1.0); break;
-    case 37u: v = vec4(uintBitsToFloat(w0), uintBitsToFloat(swapE(mem[(a + 1u) & 0x7FFFFFFu], e)), 0.0, 1.0); break;
-    case 38u: v = vec4(uintBitsToFloat(w0), uintBitsToFloat(swapE(mem[(a + 1u) & 0x7FFFFFFu], e)), uintBitsToFloat(swapE(mem[(a + 2u) & 0x7FFFFFFu], e)), uintBitsToFloat(swapE(mem[(a + 3u) & 0x7FFFFFFu], e))); break;
-    case 57u: v = vec4(uintBitsToFloat(w0), uintBitsToFloat(swapE(mem[(a + 1u) & 0x7FFFFFFu], e)), uintBitsToFloat(swapE(mem[(a + 2u) & 0x7FFFFFFu], e)), 1.0); break;
+    case 37u: v = vec4(uintBitsToFloat(w0), uintBitsToFloat(swapE(MEMR((a + 1u) & 0x7FFFFFFu), e)), 0.0, 1.0); break;
+    case 38u: v = vec4(uintBitsToFloat(w0), uintBitsToFloat(swapE(MEMR((a + 1u) & 0x7FFFFFFu), e)), uintBitsToFloat(swapE(MEMR((a + 2u) & 0x7FFFFFFu), e)), uintBitsToFloat(swapE(MEMR((a + 3u) & 0x7FFFFFFu), e))); break;
+    case 57u: v = vec4(uintBitsToFloat(w0), uintBitsToFloat(swapE(MEMR((a + 1u) & 0x7FFFFFFu), e)), uintBitsToFloat(swapE(MEMR((a + 2u) & 0x7FFFFFFu), e)), 1.0); break;
     }
     if (fmt == 33u || fmt == 34u || fmt == 35u) { if (normalized != 0) v *= isSigned != 0 ? 1.0 / 2147483647.0 : 1.0 / 4294967295.0; }
     return v * expScale;
 }
 
 // Texture size from the fetch constant (dword 2) - the host image may be bigger (scaled resolves).
-uint fetchDword(uint t, uint d) { uint i = t * 6u + d; return fetchc[i >> 2][i & 3u]; }
+uint fetchDword(uint t, uint d) { uint i = t * 6u + d; return fcv(i >> 2)[i & 3u]; }
 vec2 tsize(uint t) { uint s = fetchDword(t, 2u); return vec2(float((s & 0x1FFFu) + 1u), float(((s >> 13) & 0x1FFFu) + 1u)); }
 vec4 tfetch2D(uint t, vec2 uv, int denorm, float lod, float bias) {
     if (denorm != 0) uv /= tsize(t);
@@ -929,6 +1117,24 @@ vec4 tfetch2D(uint t, vec2 uv, int denorm, float lod, float bias) {
 vec4 tfetch3D(uint t, vec3 uvw, int denorm, float lod, float bias) {
     if (denorm != 0) uvw /= vec3(textureSize(tex3D[t], 0));
     return lod < -999.0 ? TEX3D_IMPLICIT : textureLod(tex3D[t], uvw, lod + bias);
+}
+// (the implicit-LOD marker is a compile-time property of the instruction: separate functions, so the shader holds one sample instruction per fetch, not two
+// behind a float compare that spirv-opt may not fold)
+vec4 tfetch2DI(uint t, vec2 uv, int denorm, float bias) {
+    if (denorm != 0) uv /= tsize(t);
+    return TEX2D_IMPLICIT;
+}
+vec4 tfetch2DL(uint t, vec2 uv, int denorm, float lod, float bias) {
+    if (denorm != 0) uv /= tsize(t);
+    return textureLod(tex2D[t], uv, lod + bias);
+}
+vec4 tfetch3DI(uint t, vec3 uvw, int denorm, float bias) {
+    if (denorm != 0) uvw /= vec3(textureSize(tex3D[t], 0));
+    return TEX3D_IMPLICIT;
+}
+vec4 tfetch3DL(uint t, vec3 uvw, int denorm, float lod, float bias) {
+    if (denorm != 0) uvw /= vec3(textureSize(tex3D[t], 0));
+    return textureLod(tex3D[t], uvw, lod + bias);
 }
 // Xenos cube coordinates come from the CUBE instruction: (tc, sc, 2*ma, face) with sc/tc
 // already divided-ready; reconstruct a direction for the host cube map.
@@ -946,20 +1152,61 @@ vec4 tfetchCube(uint t, vec3 coord, float lod, float bias) {
     else d = vec3(-st.x, -st.y, -1.0);
     return lod < -999.0 ? TEXCUBE_IMPLICIT : textureLod(texCube[t], d, lod + bias);
 }
+vec4 tfetchCubeI(uint t, vec3 coord, float bias) {
+    vec2 st = coord.xy * 2.0 - 3.0;
+    int f = int(coord.z + 0.5);
+    vec3 d;
+    if (f == 0) d = vec3(1.0, -st.y, -st.x);
+    else if (f == 1) d = vec3(-1.0, -st.y, st.x);
+    else if (f == 2) d = vec3(st.x, 1.0, st.y);
+    else if (f == 3) d = vec3(st.x, -1.0, -st.y);
+    else if (f == 4) d = vec3(st.x, -st.y, 1.0);
+    else d = vec3(-st.x, -st.y, -1.0);
+    return TEXCUBE_IMPLICIT;
+}
 )";
 }
 
 static int s_vkMinor = 3;
-void ShaderTranslatorSetTexSlots(uint32_t n) { s_texSlots = std::clamp<uint32_t>(n, 1, 32); }
+void ShaderTranslatorSetTexSlots(uint32_t n2d, uint32_t n3d, uint32_t ncube)
+{
+    s_texSlotsK[0] = std::clamp<uint32_t>(n2d, 1, 32);
+    s_texSlotsK[1] = std::clamp<uint32_t>(n3d, 1, 32);
+    s_texSlotsK[2] = std::clamp<uint32_t>(ncube, 1, 32);
+    s_texSlots = s_texSlotsK[0];
+}
+static uint32_t s_ringVec4 = 0;
+static bool s_ringSsbo = false;
+void ShaderTranslatorSetConstRing(uint32_t ringVec4, bool ssbo) { s_ringVec4 = ringVec4; s_ringSsbo = ssbo; }
 void ShaderTranslatorSetStores(bool vertex, bool fragment) { s_vsStores = vertex; s_psStores = fragment; }
 static bool s_floatControls = true;
+static bool s_finitePos = false;
+static bool s_memTexels = false;
+void ShaderTranslatorSetMemTexels(bool on) { s_memTexels = on; }
 void ShaderTranslatorSetDevice(int vulkanMinor, bool floatControls) { s_vkMinor = vulkanMinor; s_floatControls = floatControls; }
+void ShaderTranslatorSetFinitePosition(bool on) { s_finitePos = on; }
 
 TranslatedShader TranslateShader(bool pixel, const uint32_t* code, uint32_t dwords)
 {
     Translator t{ pixel, code, dwords };
     t.result.pixel = pixel;
     t.Run();
+    if (getenv("BO3_KEEP_PS_LINES")) t.psRead = true;
+    {
+        // drop (or unmark) the lines that only matter when the previous scalar result is read somewhere
+        std::string o;
+        o.reserve(t.out.size());
+        for (size_t p = 0; p < t.out.size();)
+        {
+            size_t e = t.out.find('\n', p);
+            if (e == std::string::npos) e = t.out.size() - 1;
+            const bool mark = e - p > 8 && t.out[p + 8] == '\x01';
+            if (!mark) o.append(t.out, p, e + 1 - p);
+            else if (t.psRead) { o.append(t.out, p, 8); o.append(t.out, p + 9, e - p - 8); }
+            p = e + 1;
+        }
+        t.out = std::move(o);
+    }
     std::string head = kCommon;
     auto replaceAll = [&](const std::string& a, const std::string& b) {
         for (size_t p; (p = head.find(a)) != std::string::npos;) head.replace(p, a.size(), b);
@@ -974,7 +1221,13 @@ TranslatedShader TranslateShader(bool pixel, const uint32_t* code, uint32_t dwor
     replaceAll("MEM_QUALIFIER", t.result.memexports && canStore ? "" : "readonly");
     if (t.result.memexports) head.insert(head.find('\n') + 1, "#define MEMEXPORT 1\n");
     if (ShaderTranslatorLite()) head.insert(head.find('\n') + 1, "#define XLITE 1\n");
+    if (getenv("BO3_XMUL_EXACT")) head.insert(head.find('\n') + 1, "#define XMUL_EXACT 1\n");
+    if (s_ringVec4) { head.insert(head.find('\n') + 1, s_ringSsbo ? "#define CONST_RING 1\n#define CONST_RING_SSBO 1\n" : "#define CONST_RING 1\n"); replaceAll("RING_VEC4", std::to_string(s_ringVec4)); }
+    if (static const bool noVf = getenv("BO3_DBG_NO_VFETCH") != nullptr; noVf)   // (diagnostics: vertex fetch costs nothing - what the shaders' ALU work is)
+        replaceAll("float expScale) {\n    uint d0", "float expScale) {\n    if (true) return vec4(0.25, 0.5, 0.75, 1.0) * expScale;\n    uint d0");
     if (!s_floatControls) head.insert(head.find('\n') + 1, "#define NO_FLOAT_CONTROLS 1\n");
+    if (s_finitePos) head.insert(head.find('\n') + 1, "#define FINITE_POS 1\n");
+    if (s_memTexels && !t.result.memexports) head.insert(head.find('\n') + 1, "#define MEM_TEXELS 1\n");
     // Pixel shaders receive the 16 interpolators in r0..r15.
     const uint32_t numTemps = t.relativeTemps ? 64u : std::max(t.maxTemp + 1, pixel ? 16u : 1u);
     replaceAll("NUM_TEMPS", std::to_string(numTemps));
@@ -982,13 +1235,14 @@ TranslatedShader TranslateShader(bool pixel, const uint32_t* code, uint32_t dwor
     replaceAll("TEX2D_IMPLICIT", pixel ? "texture(tex2D[t], uv, bias)" : "textureLod(tex2D[t], uv, bias)");
     replaceAll("TEX3D_IMPLICIT", pixel ? "texture(tex3D[t], uvw, bias)" : "textureLod(tex3D[t], uvw, bias)");
     replaceAll("TEXCUBE_IMPLICIT", pixel ? "texture(texCube[t], d, bias)" : "textureLod(texCube[t], d, bias)");
-    if (s_texSlots < 32)
     {
-        const std::string n = std::to_string(s_texSlots);
-        for (const char* a : { "tex2D", "tex3D", "texCube" })
+        const char* names[3] = { "tex2D", "tex3D", "texCube" };
+        for (int k = 0; k < 3; k++)
         {
-            replaceAll(std::string(a) + "[32];", std::string(a) + "[" + n + "];");
-            replaceAll(std::string(a) + "[t]", std::string(a) + "[t % " + n + "u]");
+            if (s_texSlotsK[k] >= 32) continue;
+            const std::string n = std::to_string(s_texSlotsK[k]), a = names[k];
+            replaceAll(a + "[32];", a + "[" + n + "];");
+            replaceAll(a + "[t]", a + "[t % " + n + "u]");
         }
     }
 
@@ -996,31 +1250,55 @@ TranslatedShader TranslateShader(bool pixel, const uint32_t* code, uint32_t dwor
     std::string mainFn;
     if (!pixel)
     {
-        io = "layout(location = 0) out vec4 oInterp[16];\n"
+        io = "#ifdef MX_COMPUTE\nvec4 oInterp[16];\n#else\nlayout(location = 0) out vec4 oInterp[16];\n#endif\n"
              "vec4 oPos = vec4(0.0, 0.0, 0.0, 1.0);\nvec4 oPointSize = vec4(0.0);\n";
         mainFn = R"(
 // The index buffer address comes as the draw's first instance (it changes with almost every
 // draw; in the push constants it re-sent them every time).
 uint fetchIndex(uint i) {
+#ifdef MX_COMPUTE
+    uint base = psInfo.x, flags = drawInfo.y, e = drawInfo.z;   // (compute: the index buffer address comes in the push constants)
+#else
     uint base = uint(gl_InstanceIndex), flags = drawInfo.y, e = drawInfo.z;
+#endif
     if ((flags & 1u) == 0u) return i;
-    if ((flags & 2u) != 0u) return swapE(mem[((base >> 2) + i) & 0x7FFFFFFu], e);
+    if ((flags & 2u) != 0u) return swapE(MEMR(((base >> 2) + i) & 0x7FFFFFFu), e);
     uint byteAddr = base + i * 2u;
-    uint w = swapE(mem[(byteAddr >> 2) & 0x7FFFFFFu], e);
+    uint w = swapE(MEMR((byteAddr >> 2) & 0x7FFFFFFu), e);
     return (byteAddr & 2u) != 0u ? (w >> 16) : (w & 0xFFFFu);
 }
 
 // one guest vertex: the translated shader for guest vertex i (of the draw)
 void runVertex(uint i) {
-    for (int k = 0; k < NUM_TEMPS; k++) r[k] = vec4(0.0);
-    for (int k = 0; k < 16; k++) oInterp[k] = vec4(0.0);
-    oPos = vec4(0.0, 0.0, 0.0, 1.0);
+ZERO_TEMPS    ZERO_INTERP    oPos = vec4(0.0, 0.0, 0.0, 1.0);
     r[0].x = float(fetchIndex(i) + drawInfo.w);
     xmain();
 }
+#ifdef FINITE_POS
+// Mali's compiler cannot select a position that is a constant NaN (LLVM ERROR in vkCreateGraphicsPipelines, seen on a Mali-G610 r32p1):
+// a vertex the game throws away on purpose with a NaN position is sent far outside the clip volume instead. Tested on the bits so
+// that no fast-math rule can remove the test.
+vec4 hostPos() {
+    vec4 p = vec4(oPos.xy * ndcScale.xy + oPos.ww * ndcOffset.xy, oPos.z * ndcScale.z + oPos.w * ndcOffset.z, oPos.w);
+    uvec4 b = floatBitsToUint(p) & 0x7FFFFFFFu;
+    if (any(greaterThan(b, uvec4(0x7F800000u)))) p = vec4(1.0e30, 1.0e30, 1.0e30, 1.0);
+    return p;
+}
+#else
 vec4 hostPos() { return vec4(oPos.xy * ndcScale.xy + oPos.ww * ndcOffset.xy, oPos.z * ndcScale.z + oPos.w * ndcOffset.z, oPos.w); }
+#endif
 
-#if defined(PRIM_RECT)
+#if defined(MX_COMPUTE)
+// Memory export on a GPU whose vertex shaders cannot write storage buffers: the guest vertex shader runs as a compute
+// shader, one invocation per guest vertex (psInfo.x = index buffer address, psInfo.y = vertex count); only its memory
+// writes matter.
+layout(local_size_x = 64) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= psInfo.y) return;
+    runVertex(i);
+}
+#elif defined(PRIM_RECT)
 // No geometry shaders (Mali, PowerVR...): a rect list drawn as 6 host vertices per rectangle. Each
 // runs the guest shader for the 3 corners given, then outputs c, a, b / b, a, d (the strip of the
 // geometry shader: d mirrors c, the corner opposite the longest edge, across the a-b diagonal).
@@ -1064,23 +1342,35 @@ void main() {
     }
     else
     {
+#ifdef __APPLE__
+        // MoltenVK drops the outputs the render pass has no attachment for; for an output array it leaves the
+        // later elements without a [[color(n)]] attribute and the Metal compiler rejects the shader: separate
+        // outputs, filled from a private array at the end of main
+        io = "layout(location = 0) in vec4 iInterp[16];\n"
+             "layout(location = 0) out vec4 oC0;\n"
+             "layout(location = 1) out vec4 oC1;\n"
+             "layout(location = 2) out vec4 oC2;\n"
+             "layout(location = 3) out vec4 oC3;\n"
+             "vec4 oC[4];\n"
+             "float oDepthV = 0.0;\n"
+             "vec4 oDepth = vec4(0.0);\n";
+#else
         io = "layout(location = 0) in vec4 iInterp[16];\n"
              "layout(location = 0) out vec4 oC[4];\n"
              "float oDepthV = 0.0;\n"
              "vec4 oDepth = vec4(0.0);\n";
+#endif
         // param_gen register (psInfo.x) selected with constant indices only
         std::string paramGen;
         for (uint32_t i = 0; i < 16; i++)
-            paramGen += Fmt("    if (psInfo.x == %uu) r[%u] = pg;\n", i, i);
+            paramGen += Fmt("    r[%u] = psInfo.x == %uu ? pg : r[%u];\n", i, i, i);   // (selects, not 16 branches)
         mainFn = std::string(R"(
 void main() {
-    for (int i = 16; i < NUM_TEMPS; i++) r[i] = vec4(0.0);
-    for (int i = 0; i < 16; i++) r[i] = iInterp[i];
-    // host sample grid: MSAA (x, y) and the resolution scale; pg is the guest pixel position
+PS_SETUP    // host sample grid: MSAA (x, y) and the resolution scale; pg is the guest pixel position
     vec2 ss = vec2(float(max(psInfo.w & 15u, 1u)), float(max((psInfo.w >> 4) & 15u, 1u)));
     float rs = float(max((psInfo.w >> 8) & 255u, 1u)) / 60.0;   // resolution scale (x60 encoded: 0.25x, 0.35x, 2/3, 1.5x)
     vec4 pg = vec4((floor(gl_FragCoord.xy / ss) + 0.5) / rs, 0.0, gl_FrontFacing ? 0.0 : 1.0);
-)") + paramGen + R"(    for (int i = 0; i < 4; i++) oC[i] = vec4(0.0);
+)") + paramGen + R"(    oC[0] = vec4(0.0); oC[1] = vec4(0.0); oC[2] = vec4(0.0); oC[3] = vec4(0.0);
     xmain();
     // Alpha test (RB_COLORCONTROL): psInfo.y = enable(8) | func, psInfo.z = reference (float bits)
     if ((psInfo.y & 8u) != 0u) {
@@ -1090,13 +1380,31 @@ void main() {
                     fn == 4u ? a > ref : fn == 5u ? a != ref : fn == 6u ? a >= ref : true;
         if (!pass) discard;
     }
-)" + std::string(t.result.writesDepth ? "    gl_FragDepth = oDepth.x;\n" : "") + "}\n";
+)" +
+#ifdef __APPLE__
+            std::string("    oC0 = oC[0]; oC1 = oC[1]; oC2 = oC[2]; oC3 = oC[3];\n") +
+#endif
+            std::string(t.result.writesDepth ? "    gl_FragDepth = oDepth.x;\n" : "") + "}\n";
     }
 
+    // The register file is set up with CONSTANT indices only (a loop with a dynamic index makes r[] a real array in memory for the driver's compiler - every
+    // register access a load / store - while constant indices let spirv-opt turn each register into plain SSA values)
+    {
+        std::string zeroTemps, zeroInterp, psSetup;
+        for (uint32_t k = 0; k < numTemps; k++) zeroTemps += Fmt("    r[%u] = vec4(0.0);\n", k);
+        for (uint32_t k = 0; k < 16; k++) zeroInterp += Fmt("    oInterp[%u] = vec4(0.0);\n", k);
+        for (uint32_t k = 16; k < numTemps; k++) psSetup += Fmt("    r[%u] = vec4(0.0);\n", k);
+        for (uint32_t k = 0; k < 16; k++) psSetup += Fmt("    r[%u] = iInterp[%u];\n", k, k);
+        auto rep = [&](const char* key, const std::string& val) { for (size_t q; (q = mainFn.find(key)) != std::string::npos;) mainFn.replace(q, strlen(key), val); };
+        rep("ZERO_TEMPS", zeroTemps);
+        rep("ZERO_INTERP", zeroInterp);
+        rep("PS_SETUP", psSetup);
+    }
     for (size_t p; (p = mainFn.find("NUM_TEMPS")) != std::string::npos;) mainFn.replace(p, 9, std::to_string(numTemps));
     t.result.constChunks = t.relativeConsts ? ~0ull : t.constChunks;
     t.result.fetchVec4 = t.fetchVec4;
-    t.result.glsl = head + io + t.out + mainFn;
+    for (uint32_t p = 0; p < 96; p++) if (t.result.vfFlags[p] & 1) t.result.vfUsed[t.result.vfUsedCount++] = uint8_t(p);
+    t.result.glsl = head + io + t.vfSpec + t.out + mainFn;
     if (!t.result.error.empty()) return t.result;
     std::string err;
     if (!CompileGlsl(pixel, t.result.glsl, t.result.spirv, err)) t.result.error = err;
@@ -1109,6 +1417,16 @@ void main() {
             g.insert(g.find('\n') + 1, v == 0 ? "#define PRIM_RECT 1\n" : "#define PRIM_QUAD 1\n");
             if (!CompileGlsl(false, g, v == 0 ? t.result.spirvRect : t.result.spirvQuad, err)) t.result.error = err;
         }
+    }
+    if (!pixel && t.result.memexports && !s_vsStores && t.result.error.empty())
+    {
+        // the compute variant: stores kept (the vertex-stage replacement above undone), writable memory
+        std::string g = t.result.glsl;
+        const std::string dropped = "if (n == 0u) return;", kept = "for (uint i = 0u; i < n; i++) mem[(addr + i) & 0x7FFFFFFu] = mxSwap(w[i], endian);";
+        if (size_t p = g.find(dropped); p != std::string::npos) g.replace(p, dropped.size(), kept);
+        if (size_t p = g.find("readonly buffer GuestMemory"); p != std::string::npos) g.replace(p, 9, "");
+        g.insert(g.find('\n') + 1, "#define MX_COMPUTE 1\n");
+        if (!CompileGlslStage(3, g, t.result.spirvMx, err)) t.result.error = "memexport compute: " + err;
     }
     return t.result;
 }
@@ -1125,9 +1443,18 @@ bool ShaderTranslatorLite()
     if (const char* e = getenv("BO3_SHADER_LITE")) return *e == '1';
     return s_lite == 1;
 }
+static std::string spvOptTag()
+{
+#ifdef BO3_HAVE_SPIRV_OPT
+    const char* m = getenv("BO3_SPIRV_OPT");
+    return std::string(" spvopt-") + (m ? m : "perf");   // (the translated SPIR-V goes through spirv-opt: part of the cache's identity)
+#else
+    return std::string();
+#endif
+}
 const char* ShaderTranslatorBuildId()
 {
-    static std::string id = std::string(__DATE__ " " __TIME__) + (getenv("BO3_NO_FETCH_OFFSETS") ? " no-offsets" : "") + (ShaderTranslatorLite() ? " lite" : "") + (s_primEmu ? " primemu" : "") +
-                            " vk1." + std::to_string(s_vkMinor) + (s_floatControls ? "" : " nofc");
+    static std::string id = std::string(__DATE__ " " __TIME__) + (getenv("BO3_NO_FETCH_OFFSETS") ? " no-offsets" : "") + (ShaderTranslatorLite() ? " lite" : "") + (getenv("BO3_XMUL_EXACT") ? " xmulx" : "") + spvOptTag() + (s_primEmu ? " primemu" : "") +
+                            " vk1." + std::to_string(s_vkMinor) + (s_floatControls ? "" : " nofc") + (s_finitePos ? " fin" : "") + (s_memTexels ? " tex" : "") + (getenv("BO3_VFETCH_GENERIC") ? "" : " vfs");
     return id.c_str();
 }

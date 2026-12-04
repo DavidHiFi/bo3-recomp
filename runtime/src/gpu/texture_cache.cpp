@@ -1,4 +1,9 @@
 #include "texture_cache.h"
+#include <atomic>
+#ifdef BO3_IOS
+#include <os/proc.h>
+#include <mach/mach.h>
+#endif
 #include "renderer.h"
 #include "shader_translator.h"
 #include "../log.h"
@@ -7,6 +12,7 @@
 
 // objects created (stats): views, samplers, 3D images, set pools, fit copies, remaps, 2D images, sets
 uint32_t g_tcNew[8];
+uint64_t g_tcUploadFailed = 0;   // uploads that did not fit the frame's buffers (retried next frame)
 uint64_t g_tcUploadedTotal = 0;
 uint64_t TextureCacheUploadedSoFar();
 
@@ -24,10 +30,13 @@ uint64_t TextureCacheUploadedSoFar();
 
 using namespace xe::gpu;
 
+static int s_memPressure = 0;   // 0 = fine, 1 = low (big new textures lose their top mip), 2 = critical (LRU textures released)
+
 bool CompileGlslStage(int stage, const std::string& glsl, std::vector<uint32_t>& spirv, std::string& error);
 
 namespace
 {
+std::atomic<uint32_t> g_vidUploads{ 0 }, g_vidDeferred{ 0 }, g_vidTornSkip{ 0 }, g_vidTornForced{ 0 };   // untrusted (video) textures, per log interval
 constexpr uint32_t kStagingSize = 64 * 1024 * 1024;
 
 struct FormatInfo
@@ -178,8 +187,17 @@ struct TexEntry
     VkImageView view = VK_NULL_HANDLE;   // last view handed out (swizzle `viewSwizzle`)
     uint32_t viewSwizzle = 0;
     uint32_t changeStreak = 0;   // consecutive checks that found it rewritten
+    uint64_t pendingHash = 0;    // untrusted: content seen last frame, uploaded once it stops changing
+    uint32_t deferred = 0;
+    uint64_t diagFrame = 0; uint32_t diagZero = 0;   // BO3_VIDEO_DIAG
+    uint64_t expectHash = 0;      // untrusted: hash of the source when the upload was decided (checked again after the CPU decode)
+    uint32_t tornSkips = 0;       // consecutive uploads dropped because the source changed while it was read
+    uint32_t zeroSkips = 0;       // consecutive uploads of a video plane dropped because it had all-zero segments (decoder not done)
+    bool tornSkip = false;
+    bool untrusted = false;      // the write tracking missed a rewrite of it (ARM: the video decoder's frames): hashed every frame
     uint64_t checkedFrame = ~0ull;
     uint32_t stagger = 0;
+    uint32_t dropMip = 0;   // top mip levels left out (memory: huge textures on a phone)
 };
 
 struct Cache
@@ -225,6 +243,7 @@ struct Cache
     VkDescriptorSetLayout untileSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout untileLayout = VK_NULL_HANDLE;
     VkPipeline untilePipe = VK_NULL_HANDLE;
+    VkPipeline bcPipe = VK_NULL_HANDLE;   // untile + BC1..5 decode to RGBA8 (GPUs without BC: iPhone, Mali, PowerVR)
     VkDescriptorPool untilePool = VK_NULL_HANDLE;
     VkBufferObj untileBuf[2];
     VkDescriptorSet untileSet[2] = {};
@@ -590,6 +609,36 @@ void DecodeLevel(uint8_t* dst, const LevelSrc& lv, uint32_t layers, const xenos:
     uint32_t sliceOut = lv.bw * lv.bh * outBpb;
     const bool bc = fi.decode >= kDecodeBC1;
     const uint32_t texPitch = lv.bw * fi.blockW * 4;   // BC decode: texel rows
+    // Linear (untiled) 1 / 2 / 4-byte texels, one layer: a row is a run of bytes, byte-swapped a dword at a time (the per-texel loop below
+    // cost a third of the command thread for the video planes - three 1280x720 / 640x360 planes rewritten every frame)
+    if (!bc && !fi.decode && !f.tiled && !is3D && layers == 1 && fi.bytesPerBlock <= 4 && (fi.bytesPerBlock & (fi.bytesPerBlock - 1)) == 0)
+    {
+        const uint32_t bpb = fi.bytesPerBlock, rowBytes = lv.bw * bpb;
+        const uint32_t limit = 0x20000000u - (lv.base - 0xA0000000u);
+        static thread_local std::vector<uint32_t> tmp;
+        for (uint32_t y = 0; y < lv.bh; y++)
+        {
+            const uint32_t srcOff = ((y + lv.offY) * lv.pitchBlocks + lv.offX) * bpb;
+            if (uint64_t(srcOff) + rowBytes > limit) continue;
+            const uint32_t addr = lv.base + srcOff, lead = addr & 3;
+            const uint32_t nDw = (lead + rowBytes + 3) / 4;
+            const uint8_t* src = g_base + (addr & ~3u);
+            uint8_t* d = dst + y * rowBytes;
+            uint32_t* out;
+            if (lead == 0 && (rowBytes & 3) == 0) out = reinterpret_cast<uint32_t*>(d);
+            else { if (tmp.size() < nDw) tmp.resize(nDw); out = tmp.data(); }
+            const uint32_t* in = reinterpret_cast<const uint32_t*>(src);
+            switch (f.endianness)
+            {
+            case xenos::Endian::k8in16: for (uint32_t i = 0; i < nDw; i++) { uint32_t v = in[i]; out[i] = ((v & 0x00FF00FF) << 8) | ((v & 0xFF00FF00) >> 8); } break;
+            case xenos::Endian::k8in32: for (uint32_t i = 0; i < nDw; i++) out[i] = __builtin_bswap32(in[i]); break;
+            case xenos::Endian::k16in32: for (uint32_t i = 0; i < nDw; i++) { uint32_t v = in[i]; out[i] = (v << 16) | (v >> 16); } break;
+            default: memcpy(out, in, size_t(nDw) * 4); break;
+            }
+            if (out != reinterpret_cast<uint32_t*>(d)) memcpy(d, reinterpret_cast<const uint8_t*>(out) + lead, rowBytes);
+        }
+        return;
+    }
     for (uint32_t z = 0; z < layers; z++)
         for (uint32_t y = 0; y < lv.bh; y++)
             for (uint32_t x = 0; x < lv.bw; x++)
@@ -660,9 +709,10 @@ layout(push_constant) uniform P {
     uint totalDwords, is3D, heightAligned, pad2;
 } pc;
 uint swapE(uint v, uint e) {
-    if (e == 1u) return ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
-    if (e == 2u) return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
-    if (e == 3u) return (v << 16) | (v >> 16);
+    // (bitfield ops: Intel's Windows driver miscompiles the shift-and-mask byte swap)
+    if (e == 1u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 8, 8), v, 8, 8), bitfieldExtract(v, 24, 8), 16, 8), v >> 16, 24, 8);
+    if (e == 2u) return bitfieldInsert(bitfieldInsert(bitfieldInsert(bitfieldExtract(v, 24, 8), bitfieldExtract(v, 16, 8), 8, 8), bitfieldExtract(v, 8, 8), 16, 8), v, 24, 8);
+    if (e == 3u) return bitfieldInsert(v >> 16, v, 16, 16);
     return v;
 }
 int tiled2D(int x, int y, uint pitchAligned, uint log2bpb) {
@@ -716,6 +766,72 @@ void main() {
     }
 }
 )";
+// Same untiling + endian swap, then the block is decoded as well: BC1..BC5 -> RGBA8 texels (one invocation per
+// 4x4 block, 16 texel dwords written). For GPUs without textureCompressionBC the CPU decoded every texel before.
+// pc.pad2 = mode: 0 BC1, 1 BC2, 2 BC3, 3 BC4, 4 BC5; pc.totalDwords = blocks (all slices).
+const char* kBcMainCs = R"(
+uvec4 colorTexel(uint d0, uint d1, uint t, bool alpha1bit) {
+    uint c0 = d0 & 0xFFFFu, c1 = d0 >> 16;
+    uvec3 p0 = uvec3(((c0 >> 11) & 31u) * 255u / 31u, ((c0 >> 5) & 63u) * 255u / 63u, (c0 & 31u) * 255u / 31u);
+    uvec3 p1 = uvec3(((c1 >> 11) & 31u) * 255u / 31u, ((c1 >> 5) & 63u) * 255u / 63u, (c1 & 31u) * 255u / 31u);
+    uint idx = (d1 >> (2u * t)) & 3u;
+    bool four = (c0 > c1) || !alpha1bit;
+    if (idx == 0u) return uvec4(p0, 255u);
+    if (idx == 1u) return uvec4(p1, 255u);
+    if (four) return idx == 2u ? uvec4((2u * p0 + p1 + 1u) / 3u, 255u) : uvec4((p0 + 2u * p1 + 1u) / 3u, 255u);
+    return idx == 2u ? uvec4((p0 + p1) / 2u, 255u) : uvec4(0u);
+}
+uint alphaTexel(uint e0, uint e1, uint t) {
+    uint a0 = e0 & 255u, a1 = (e0 >> 8) & 255u;
+    uint p = 16u + 3u * t;
+    uint idx = (p + 3u <= 32u) ? ((e0 >> p) & 7u) : (p >= 32u ? ((e1 >> (p - 32u)) & 7u) : (((e0 >> p) | (e1 << (32u - p))) & 7u));
+    if (idx == 0u) return a0;
+    if (idx == 1u) return a1;
+    uint k = idx - 1u;
+    if (a0 > a1) return ((7u - k) * a0 + k * a1 + 3u) / 7u;
+    if (idx == 6u) return 0u;
+    if (idx == 7u) return 255u;
+    return ((5u - k) * a0 + k * a1 + 2u) / 5u;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.totalDwords) return;
+    uint mode = pc.pad2;
+    uint blocksPerSlice = pc.bw * pc.bh;
+    uint z = i / blocksPerSlice, r = i % blocksPerSlice;
+    uint bx = r % pc.bw, by = r / pc.bw;
+    uint a = blockAddr(bx, by, z);
+    uint d0 = swapE(mem[(a >> 2) & 0x7FFFFFFu], pc.endian);
+    uint d1 = swapE(mem[((a + 4u) >> 2) & 0x7FFFFFFu], pc.endian);
+    uint d2 = 0u, d3 = 0u;
+    if (mode == 1u || mode == 2u || mode == 4u) {
+        d2 = swapE(mem[((a + 8u) >> 2) & 0x7FFFFFFu], pc.endian);
+        d3 = swapE(mem[((a + 12u) >> 2) & 0x7FFFFFFu], pc.endian);
+    }
+    uint rowDwords = pc.bw * 4u;
+    uint outBase = pc.dstDword + z * blocksPerSlice * 16u + (by * 4u) * rowDwords + bx * 4u;
+    for (uint t = 0u; t < 16u; t++) {
+        uvec4 px;
+        if (mode == 0u) px = colorTexel(d0, d1, t, true);
+        else if (mode == 1u) {
+            px = colorTexel(d2, d3, t, false);
+            uint byteIdx = t / 2u;
+            uint ab = ((byteIdx < 4u ? d0 : d1) >> (8u * (byteIdx & 3u))) & 255u;
+            px.a = ((ab >> ((t & 1u) * 4u)) & 15u) * 17u;
+        }
+        else if (mode == 2u) { px = colorTexel(d2, d3, t, false); px.a = alphaTexel(d0, d1, t); }
+        else if (mode == 3u) px = uvec4(alphaTexel(d0, d1, t), 0u, 0u, 255u);
+        else px = uvec4(alphaTexel(d0, d1, t), alphaTexel(d2, d3, t), 0u, 255u);
+        o[outBase + (t >> 2) * rowDwords + (t & 3u)] = px.r | (px.g << 8) | (px.b << 16) | (px.a << 24);
+    }
+}
+)";
+std::string BcShaderSource()
+{
+    std::string src = kUntileCs;
+    src = src.substr(0, src.find("uint readByte("));   // the shared head: push constants, swap, tiling, blockAddr
+    return src + kBcMainCs;
+}
 constexpr uint32_t kUntileSize = 64 * 1024 * 1024;
 
 bool InitUntile()
@@ -751,6 +867,26 @@ bool InitUntile()
     ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr };
     ci.layout = c.untileLayout;
     VK_CHECK(vkCreateComputePipelines(g_vk.device, g_vk.pipelineCache, 1, &ci, nullptr, &c.untilePipe));
+    {   // the BC decode variant (same layout); failing only means the CPU decodes DXT as before
+        std::vector<uint32_t> bspv;
+        std::string berr;
+        if (!CompileGlslStage(3, BcShaderSource(), bspv, berr)) LogWarn("texture: BC decode shader: %s", berr.c_str());
+        else
+        {
+            VkShaderModuleCreateInfo bmi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+            bmi.codeSize = bspv.size() * 4;
+            bmi.pCode = bspv.data();
+            VkShaderModule bmod;
+            if (vkCreateShaderModule(g_vk.device, &bmi, nullptr, &bmod) == VK_SUCCESS)
+            {
+                VkComputePipelineCreateInfo bci = ci;
+                bci.stage.module = bmod;
+                if (vkCreateComputePipelines(g_vk.device, g_vk.pipelineCache, 1, &bci, nullptr, &c.bcPipe) != VK_SUCCESS)
+                    { c.bcPipe = VK_NULL_HANDLE; LogWarn("texture: BC decode pipeline failed: DXT stays on the CPU"); }
+                else Log("texture: GPU BC1-5 decoding enabled");
+            }
+        }
+    }
     VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 };
     VkDescriptorPoolCreateInfo dp{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dp.maxSets = 2;
@@ -791,6 +927,7 @@ bool Upload(VkCommandBuffer cmd, TexEntry& e, const xenos::xe_gpu_texture_fetch_
     }
     else
         levels = GetLevels(f, fi, width, height, depth);
+    if (e.dropMip && levels.size() > e.dropMip) levels.erase(levels.begin(), levels.begin() + e.dropMip);
     levels.resize(std::min<size_t>(levels.size(), e.img.mips));
 
     uint32_t outBpb = OutBytes(fi);
@@ -799,7 +936,12 @@ bool Upload(VkCommandBuffer cmd, TexEntry& e, const xenos::xe_gpu_texture_fetch_
 
     static const bool cpuUntile = getenv("BO3_CPU_UNTILE") != nullptr;   // diagnostics
     uint32_t goff = (c.untileOffset + 15) & ~15u;
-    if (!fi.decode && !cpuUntile && goff + total <= kUntileSize && InitUntile())
+    const bool bcDecode = fi.decode >= kDecodeBC1;
+    static const bool cpuBC = getenv("BO3_CPU_BC") != nullptr;   // diagnostics: DXT decoded on the CPU
+    // (the video decoder's planes - linear, rewritten every frame - are untiled on the CPU, a snapshot of the moment the draw is
+    // recorded: the GPU runs behind the game and read the memory live, already holding the decoder's next frame - torn rows. Tiled textures
+    // that are rewritten every frame (a HUD / dynamic map: 813 uploads in 833 frames) stay on the GPU path: per-texel CPU untiling was a third of the command thread)
+    if ((!fi.decode || (bcDecode && !cpuBC)) && !cpuUntile && !(e.untrusted && !fi.decode && !f.tiled) && goff + total <= kUntileSize && InitUntile() && (!bcDecode || c.bcPipe))
     {
         endPass();
         // copy mode: the texture's memory goes up to the GPU's copy first (what the GPU itself wrote there -
@@ -807,8 +949,11 @@ bool Upload(VkCommandBuffer cmd, TexEntry& e, const xenos::xe_gpu_texture_fetch_
         if (WatchNeedsRequests())
             for (auto& lv : levels)
                 WatchRequestUpload(lv.base - 0xA0000000u, std::max<uint32_t>(lv.sliceStride * std::max(depth, 1u), lv.pitchAligned * l.heightAligned * fi.bytesPerBlock));
+        if (e.untrusted)   // (its stores are not all seen by the write tracking: clean the whole texture out of the CPU caches)
+            for (auto& lv : levels)
+                WatchCleanRange(lv.base - 0xA0000000u, std::max<uint32_t>(lv.sliceStride * std::max(depth, 1u), lv.pitchAligned * l.heightAligned * fi.bytesPerBlock));
         VkCommandBuffer cb = cmd;
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.untilePipe);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, bcDecode ? c.bcPipe : c.untilePipe);
         g_computeDispatched = true;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.untileLayout, 0, 1, &c.untileSet[c.frame], 0, nullptr);
         std::vector<VkBufferImageCopy> copies;
@@ -820,11 +965,13 @@ bool Upload(VkCommandBuffer cmd, TexEntry& e, const xenos::xe_gpu_texture_fetch_
             uint32_t bytes = lv.bw * lv.bh * outBpb * depth;
             uint32_t pcv[16] = { lv.base - 0xA0000000u, (goff + pos) / 4, lv.bw, lv.bh, depth, lv.pitchAligned, lv.pitchBlocks,
                                  lv.offX | (lv.offY << 16), lv.sliceStride, log2Bpb, uint32_t(f.tiled), uint32_t(f.endianness),
-                                 (bytes + 3) / 4, is3D ? 1u : 0u, l.heightAligned, 0 };
+                                 (bytes + 3) / 4, is3D ? 1u : 0u, l.heightAligned, bcDecode ? uint32_t(fi.decode - kDecodeBC1) : 0u };
+            if (bcDecode) pcv[12] = lv.bw * lv.bh * depth;   // one invocation per block
             vkCmdPushConstants(cb, c.untileLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, pcv);
             vkCmdDispatch(cb, (pcv[12] + 63) / 64, 1, 1);
             VkBufferImageCopy bic{};
             bic.bufferOffset = goff + pos;
+            if (bcDecode) { bic.bufferRowLength = lv.bw * fi.blockW; bic.bufferImageHeight = lv.bh * fi.blockH; }
             bic.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i, 0, is3D ? 1u : depth };
             bic.imageExtent = { lv.width, lv.height, is3D ? depth : 1u };
             copies.push_back(bic);
@@ -865,6 +1012,16 @@ bool Upload(VkCommandBuffer cmd, TexEntry& e, const xenos::xe_gpu_texture_fetch_
         copies.push_back(bic);
         pos += (lv.bw * lv.bh * outBpb * depth + 15) & ~15u;
     }
+    if (e.untrusted && e.expectHash && !is3D && e.tornSkips < 4)
+    {
+        // a texture the decoder threads rewrite: did the source change while it was decoded above? Then the staging copy is torn: drop it.
+        const uint32_t phys = (f.base_address << 12) & 0x1FFFFFFF;
+        const uint32_t nbytes = std::min<uint32_t>(l.totalBytes, 0x20000000 - phys);
+        const uint64_t dims = width ^ (uint64_t(height) << 20) ^ (uint64_t(depth) << 40);
+        if ((HashRange(g_base + 0xA0000000 + phys, nbytes) ^ dims) != e.expectHash) { e.tornSkips++; e.tornSkip = true; g_vidTornSkip++; return true; }
+    }
+    if (e.untrusted && e.tornSkips >= 4) g_vidTornForced++;   // (accepted although it kept changing)
+    e.tornSkips = 0;
     static const char* texDump = getenv("BO3_TEX_DUMP");   // diagnostics: raw untiled uploads (base level)
     if (texDump && !is3D && depth == 1)
     {
@@ -1092,7 +1249,7 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
     bool noLinear = false;
     {
         static std::map<VkFormat, bool> filters;
-        VkFormat hf = depthFetch ? VK_FORMAT_UNDEFINED : GetFormatRaw(f.format).vk;
+        VkFormat hf = depthFetch ? VK_FORMAT_UNDEFINED : GetFormat(f.format).vk;   // (the image format: RGBA8 for DXT decoded on a GPU without BC)
         if (hf != VK_FORMAT_UNDEFINED)
         {
             auto it = filters.find(hf);
@@ -1177,17 +1334,51 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
     {
         e.kind = kind;
         e.stagger = uint32_t(key >> 7) * 2654435761u >> 28;
+        // video planes (Bink: 8-bit luma + chroma, 640x360 and up) are rewritten by decoder threads every frame: not trusted from the start
+        // (the chroma planes are half that size - 320x180 for a 640x360 video - and zero chroma is green: 16:9 planes from 320x180 count too)
+        if (kind == kKind2D && uint32_t(f.format) == 2 && ((width >= 640 && height >= 360) || (width >= 320 && height >= 180 && width * 9 == height * 16))) e.untrusted = true;
         if (kind == kKind3D) e.img = MakeImage3D(width, height, depth, fi.vk);
         else
         {
             uint32_t mips = uint32_t(GetLevels(f, fi, width, height, depth).size());
-            e.img = VkCreateImage(width, height, fi.vk, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mips, depth, kind == kKindCube);
+            uint32_t w = width, h = height;
+#ifdef BO3_IOS
+            // a phone's memory: huge 2D textures are kept without their top level (1/4 of the memory; the screen is
+            // 1280x720 or less anyway) - 2048+ always, 1024+ while memory is short. BO3_NO_MIP_DROP=1 keeps them whole.
+            static const bool noDrop = getenv("BO3_NO_MIP_DROP") != nullptr;
+            if (!noDrop && kind == kKind2D && depth == 1 && mips > 2 && ((std::max(width, height) >= 2048) || (s_memPressure >= 1 && std::max(width, height) >= 1024)))
+            {
+                e.dropMip = 1;
+                mips -= 1; w = std::max(1u, width >> 1); h = std::max(1u, height >> 1);
+            }
+#endif
+            e.img = VkCreateImage(w, h, fi.vk, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mips, depth, kind == kKindCube);
             g_tcNew[6]++;
         }
     }
     if (e.checkedFrame != c.frameCounter)
     {
         e.checkedFrame = c.frameCounter;
+        if (static const bool diag = getenv("BO3_VIDEO_DIAG") != nullptr; diag && e.untrusted && uint32_t(f.format) == 2 && width >= 320)
+        {
+            // video plane diagnostics: 128-byte segments that are all zero (a decoder block not written yet / never written)
+            const uint8_t* sp = g_base + 0xA0000000 + phys;
+            uint32_t n = std::min<uint32_t>(width * height, 0x20000000 - phys), zero = 0;
+            for (uint32_t o = 0; o + 128 <= n; o += 128)
+            {
+                const uint64_t* q = reinterpret_cast<const uint64_t*>(sp + o);
+                uint64_t acc = 0;
+                for (int i = 0; i < 16; i++) acc |= q[i];
+                zero += acc == 0;
+            }
+            if (e.diagFrame && c.frameCounter >= e.diagFrame + 10)
+            {
+                static int logged = 0;
+                if (logged++ < 60) Log("video diag: plane 0x%08X %ux%u zero segments %u -> %u ten frames later", phys, width, height, e.diagZero, zero);
+                e.diagFrame = 0;
+            }
+            if (!e.diagFrame && zero > 6) { e.diagFrame = c.frameCounter; e.diagZero = zero; }
+        }
         Layout l = GetLayout(f, fi, width, height, depth, is3D);
         uint32_t bytes = std::min<uint32_t>(l.totalBytes, 0x20000000 - phys);
         // Small textures: dense hash every frame. Big ones: sparse sample every frame and the
@@ -1195,6 +1386,7 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
         const uint8_t* src = g_base + 0xA0000000 + phys;
         uint64_t dims = width ^ (uint64_t(height) << 20) ^ (uint64_t(depth) << 40);
         bool changed;
+        uint64_t prevHashForTorn = e.hash;
         static const bool denseHash = getenv("BO3_DENSE_HASH") != nullptr;   // diagnostics
         static const bool watchVerify = getenv("BO3_WATCH_VERIFY") != nullptr;   // diagnostics: report missed changes
         if (WatchEnabled() && !denseHash)
@@ -1202,17 +1394,18 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
             // Untouched pages: no memory read at all. Written (or first seen): re-armed, then hashed.
             // Writes it cannot see (GPU paths not reported) are caught by a sparse sample every
             // 64 frames.
-            bool clean = WatchCheckAndArm(phys, bytes, e.watchStamp) && e.hash != 0;
+            bool clean = WatchCheckAndArm(phys, bytes, e.watchStamp) && e.hash != 0 && !e.untrusted;
             bool audit = clean && ((c.frameCounter + e.stagger) & 63) == 0;
             if (audit && !watchVerify && (HashSparse(src, bytes) ^ dims) != e.sparseHash)
             {
                 static int n = 0;
                 if (n++ < 20) Log("texture: change at 0x%08X found by the sparse audit (%u bytes, fmt %u %ux%u)", phys, bytes, uint32_t(f.format), width, height);
                 clean = false;
+                e.untrusted = bytes <= 4u * 1024 * 1024;
             }
             // Rewritten at every recent check (streamed / per-frame textures): upload without
             // hashing - except every 32nd time, to notice when it settles.
-            if (!clean && !watchVerify && e.changeStreak >= 4 && bytes > 64 * 1024 && ((c.frameCounter + e.stagger) & 31) != 0)
+            if (!clean && !watchVerify && !e.untrusted && e.changeStreak >= 4 && bytes > 64 * 1024 && ((c.frameCounter + e.stagger) & 31) != 0)
             {
                 changed = true;
                 e.changeStreak++;
@@ -1223,9 +1416,13 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
                 if (clean && h != e.hash && WatchClean(phys, bytes, e.watchStamp))   // (not a store that landed meanwhile)
                     LogWarn("texture: write tracking missed a change at 0x%08X (%u bytes, fmt %u %ux%u)", phys, bytes, uint32_t(f.format), width, height);
                 changed = h != e.hash;
+                prevHashForTorn = e.hash;
+                e.expectHash = e.untrusted ? h : 0;
+                if (changed && e.untrusted) g_vidUploads++;   // (no waiting for the decoder to hold still: a video changes every frame and that left it at a quarter of its speed; the torn-read check after the decode is what guards)
                 e.hash = h;
                 e.sparseHash = HashSparse(src, bytes) ^ dims;
                 e.changeStreak = changed ? e.changeStreak + 1 : 0;
+                if (e.changeStreak >= 6 && bytes >= 256 * 1024 && bytes <= 4u * 1024 * 1024) e.untrusted = true;   // streamed every frame (video)
             }
             else changed = false;
         }
@@ -1248,9 +1445,48 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
                 e.hash = h;
             }
         }
+        if (changed && e.untrusted && uint32_t(f.format) == 2 && width >= 320)
+        {
+            // A video plane the decoder threads have not finished writing has 16-byte pieces that are all zero (zero chroma / luma
+            // shows as green blocks): keep the previous image for up to 3 frames, then take it as it is (a video with real black).
+            static const bool diag2 = getenv("BO3_VIDEO_DIAG2") != nullptr;   // diagnostics: log them
+            static const bool noZeroSkip = getenv("BO3_NO_ZERO_SKIP") != nullptr;
+            const uint8_t* sp = g_base + 0xA0000000 + phys;
+            uint32_t n = std::min<uint32_t>(width * height, 0x20000000 - phys), zero = 0, total = 0;
+            for (uint32_t o = 0; o + 16 <= n; o += 16, total++)   // (a decoded block is 16-32 pixels wide: 16-byte pieces)
+            {
+                const uint64_t* q = reinterpret_cast<const uint64_t*>(sp + o);
+                zero += (q[0] | q[1]) == 0;
+            }
+            if (diag2 && zero)
+            {
+                static std::atomic<uint32_t> bad{ 0 };
+                if (bad++ < 200) Log("video diag2: frame %llu plane 0x%08X %ux%u zero segments %u/%u (skips so far %u)", (unsigned long long)c.frameCounter, phys, width, height, zero, total, e.zeroSkips);
+            }
+            if (zero && !noZeroSkip && e.zeroSkips < 3 && e.hash != 0)
+            {
+                e.zeroSkips++;
+                changed = false;
+                e.hash = prevHashForTorn;   // (asked again next frame)
+            }
+            else e.zeroSkips = 0;
+        }
         if (changed)
         {
-            if (!Upload(cmd, e, f, fi, width, height, depth, is3D, endPass)) { e.hash = e.sparseHash = 0; return false; }
+            e.tornSkip = false;
+            const bool upOk = Upload(cmd, e, f, fi, width, height, depth, is3D, endPass);
+            if (upOk && e.tornSkip) { e.tornSkip = false; e.hash = prevHashForTorn; }   // (the source changed while it was read: nothing uploaded, the old image stays, asked again next frame)
+            if (!upOk)
+            {
+                e.hash = e.sparseHash = 0;
+                g_tcUploadFailed++;
+                static int logged = 0;
+                if (logged++ < 40)
+                    LogWarn("texture: upload failed (frame %llu) fmt %u %ux%ux%u mips %u (decoded %u MB; this frame: untile %u MB, staging %u MB used)",
+                            (unsigned long long)c.frameCounter, uint32_t(f.format), width, height, depth, e.img.mips,
+                            uint32_t(uint64_t(width) * height * depth * 4 / (1024 * 1024)), c.untileOffset >> 20, c.stagingOffset >> 20);
+                return false;
+            }
         }
     }
     if (!e.view || e.viewSwizzle != uint32_t(f.swizzle)) { e.view = View(e.img, f.swizzle, kind); e.viewSwizzle = f.swizzle; }
@@ -1329,7 +1565,7 @@ static void UntileSelfTest()
     VK_CHECK(vkCreateFence(g_vk.device, &fci, nullptr, &fence));
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    VK_CHECK(vkQueueSubmit(g_vk.queue, 1, &si, fence));
+    VK_CHECK(VkQueueSubmitFg(g_vk.queue, 1, &si, fence));
     VK_CHECK(vkWaitForFences(g_vk.device, 1, &fence, VK_TRUE, 5000000000ull));
     const uint32_t* op = static_cast<const uint32_t*>(out.mapped);
     uint32_t bad = 0, firstBad = UINT32_MAX;
@@ -1372,25 +1608,69 @@ void TextureCacheInit(VkDescriptorSetLayout set1Layout)
 // cached descriptor sets). Without it the cache only grew: a match keeps creating textures at
 // new addresses (streaming, dynamic ones), ~1 per frame -> 200k+ entries and growing GPU memory
 // in a long session. BO3_TEX_KEEP_FRAMES=n (default 1800 guest frames) / 0 = never.
+// Memory pressure (iOS: the system kills / throttles an app that keeps growing). os_proc_available_memory() is what the
+// process can still allocate before jetsam. 0 = no pressure, 1 = low (big new textures lose their top mip), 2 = critical
+// (the least recently used textures are released).
+size_t HostAvailableMemoryMB()
+{
+#ifdef BO3_IOS
+    return os_proc_available_memory() / (1024 * 1024);
+#else
+    return 0;
+#endif
+}
+size_t HostFootprintMB()
+{
+#ifdef BO3_IOS
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) return size_t(vi.phys_footprint / (1024 * 1024));
+#endif
+    return 0;
+}
+static void UpdateMemoryPressure()
+{
+#ifdef BO3_IOS
+    static const size_t lowMB = getenv("BO3_MEM_LOW_MB") ? size_t(atoi(getenv("BO3_MEM_LOW_MB"))) : 1500;
+    size_t avail = HostAvailableMemoryMB();
+    int p = avail < lowMB / 2 ? 2 : avail < lowMB ? 1 : 0;
+    if (p != s_memPressure) Log("memory: pressure level %d (%zu MB still available, footprint %zu MB)", p, avail, HostFootprintMB());
+    s_memPressure = p;
+#endif
+}
+
+static void EvictTextures(uint64_t minAge, size_t maxCount);
 static void EvictUnusedTextures()
 {
     static const uint64_t keep = getenv("BO3_TEX_KEEP_FRAMES") ? strtoull(getenv("BO3_TEX_KEEP_FRAMES"), nullptr, 10) : 1800;
     if (!keep || c.textures.size() < 512) return;
+    EvictTextures(keep, SIZE_MAX);
+}
+
+// Releases textures not used for `minAge` frames: all of them, or the `maxCount` least recently used.
+static void EvictTextures(uint64_t minAge, size_t maxCount)
+{
     std::unordered_set<VkImage> dead;
-    for (auto it = c.textures.begin(); it != c.textures.end();)
+    std::vector<std::pair<uint64_t, uint64_t>> victims;   // (last use, key)
+    for (auto& kv : c.textures)
+        if (kv.second.checkedFrame != ~0ull && kv.second.checkedFrame + minAge < c.frameCounter) victims.push_back({ kv.second.checkedFrame, kv.first });
+    if (victims.size() > maxCount)
     {
+        std::nth_element(victims.begin(), victims.begin() + maxCount, victims.end());
+        victims.resize(maxCount);
+    }
+    for (auto& v : victims)
+    {
+        auto it = c.textures.find(v.second);
+        if (it == c.textures.end()) continue;
         TexEntry& e = it->second;
-        if (e.checkedFrame != ~0ull && e.checkedFrame + keep < c.frameCounter)
+        if (e.img.image)
         {
-            if (e.img.image)
-            {
-                dead.insert(e.img.image);
-                VkImageObj img = e.img;
-                c.graveyard.push_back({ c.frameCounter, [img]() mutable { VkDestroyImage(img); } });
-            }
-            it = c.textures.erase(it);
+            dead.insert(e.img.image);
+            VkImageObj img = e.img;
+            c.graveyard.push_back({ c.frameCounter, [img]() mutable { VkDestroyImage(img); } });
         }
-        else ++it;
+        c.textures.erase(it);
     }
     if (dead.empty()) return;
     for (auto it = c.views.begin(); it != c.views.end();)
@@ -1423,10 +1703,18 @@ void TextureCacheBeginFrame(uint32_t frameIndex, bool newFrame)
     c.poolSerial++;
     if (newFrame) c.frameCounter++;   // textures are re-validated once per guest frame
     if (newFrame && c.frameCounter % 600 == 0) EvictUnusedTextures();
+    if (newFrame && c.frameCounter % 30 == 0)
+    {
+        UpdateMemoryPressure();
+        // low on memory: release the least recently used textures (they are uploaded again when a draw needs them)
+        if (s_memPressure >= 2 && c.frameCounter % 60 == 0 && c.textures.size() > 256) EvictTextures(120, std::max<size_t>(64, c.textures.size() / 4));
+        else if (s_memPressure == 1 && c.frameCounter % 300 == 0 && c.textures.size() > 512) EvictTextures(600, SIZE_MAX);
+    }
     // Objects retired 3+ frames ago are no longer referenced by any command buffer.
+    static const uint64_t graveLife = getenv("BO3_GRAVEYARD_FRAMES") ? uint64_t(atoi(getenv("BO3_GRAVEYARD_FRAMES"))) : g_vk.props.vendorID == 0x8086 ? 60 : 3;   // frames retired objects live (Intel igvk 31.0.101.2111 crashed at the game -> end screen change with 3: it still touches what was freed)
     for (auto it = c.graveyard.begin(); it != c.graveyard.end();)
     {
-        if (c.frameCounter >= it->first + 3) { it->second(); it = c.graveyard.erase(it); }
+        if (c.frameCounter >= it->first + graveLife) { it->second(); it = c.graveyard.erase(it); }
         else ++it;
     }
 }
@@ -1607,7 +1895,7 @@ VkDescriptorSet TextureCacheBuildSet(VkCommandBuffer cmd, VkDescriptorPool pool,
         }
         if (!m.ok) continue;   // dummy
         Cache::SetEntry& e = entries[n++];
-        e.slot = (t % g_vk.texSlots) | (uint32_t(kind) << 5);
+        e.slot = (t % g_vk.texSlotsK[kind]) | (uint32_t(kind) << 5);
         e.view = m.info.imageView;
         e.sampler = m.info.sampler;
         key = (key ^ e.slot) * 1099511628211ull;
@@ -1687,7 +1975,7 @@ VkDescriptorSet TextureCacheBuildSet(VkCommandBuffer cmd, VkDescriptorPool pool,
     VkDescriptorImageInfo infos[3][32];
     VkImageView dv[3] = { c.dummy2D.view, c.dummy3D.view, c.dummyCube.view };
     for (uint32_t b = 0; b < 3; b++)
-        for (uint32_t i = 0; i < g_vk.texSlots; i++) infos[b][i] = { dummySampler, dv[b], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        for (uint32_t i = 0; i < g_vk.texSlotsK[b]; i++) infos[b][i] = { dummySampler, dv[b], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     for (uint32_t i = 0; i < n; i++)
         infos[entries[i].slot >> 5][entries[i].slot & 31] = { entries[i].sampler, entries[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkWriteDescriptorSet w[3] = {};
@@ -1696,7 +1984,7 @@ VkDescriptorSet TextureCacheBuildSet(VkCommandBuffer cmd, VkDescriptorPool pool,
         w[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[b].dstSet = set;
         w[b].dstBinding = b;
-        w[b].descriptorCount = g_vk.texSlots;
+        w[b].descriptorCount = g_vk.texSlotsK[b];
         w[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w[b].pImageInfo = infos[b];
     }
@@ -1708,6 +1996,7 @@ VkDescriptorSet TextureCacheBuildSet(VkCommandBuffer cmd, VkDescriptorPool pool,
     return set;
 }
 
+uint64_t TextureCacheUploadFailures() { return g_tcUploadFailed; }
 uint64_t TextureCacheUploadedBytes()
 {
     uint64_t v = c.uploaded;
@@ -1717,3 +2006,5 @@ uint64_t TextureCacheUploadedBytes()
 }
 
 uint64_t TextureCacheUploadedSoFar() { return g_tcUploadedTotal + c.uploaded; }
+// video textures (decoder threads rewrite them): uploads / waits for them to hold still / uploads dropped because the source changed while it was read / forced
+void TextureCacheVideoStats(uint32_t out[4]) { out[0] = g_vidUploads.exchange(0); out[1] = g_vidDeferred.exchange(0); out[2] = g_vidTornSkip.exchange(0); out[3] = g_vidTornForced.exchange(0); }

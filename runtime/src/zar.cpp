@@ -160,7 +160,7 @@ struct Walker
             fs::path dst = fs::path(outDir) / path;
             std::error_code ec;
             fs::create_directories(dst.parent_path(), ec);
-            FILE* o = fopen(dst.c_str(), "wb");
+            FILE* o = fopen(dst.string().c_str(), "wb");
             if (!o) { err = "cannot write " + dst.string(); return false; }
             bool ok = r.ReadRange(off, size, o);
             ok = fclose(o) == 0 && ok;

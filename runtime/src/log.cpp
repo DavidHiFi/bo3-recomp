@@ -9,6 +9,10 @@
 #include <unistd.h>
 #endif
 #include <mutex>
+#include <string>
+#if defined(_WIN32) || defined(BO3_IOS)
+#include <SDL3/SDL.h>
+#endif
 
 bool g_logImports = false;
 
@@ -47,13 +51,30 @@ void LogImpl(const char* level, const char* fmt, ...)
         if (fd >= 0) pub = fdopen(fd, "w");
     }
     if (pub) { fprintf(pub, "[%9.4f %s t%-2u] %s\n", t, level, th ? th->id : 0, buf); fflush(pub); }
+#elif !defined(_WIN32) && !defined(BO3_IOS)
+    // Linux: also bo3.log next to the game (stderr is lost when the game is started from a launcher / the desktop)
+    static FILE* lf = fopen("bo3.log", "w");
+    if (lf) { fprintf(lf, "[%9.4f %s t%-2u] %s\n", t, level, th ? th->id : 0, buf); fflush(lf); }
+#elif defined(_WIN32) || defined(BO3_IOS)
+    // (iOS: bo3.log in the app's Documents, shown in the Files app)
+    // next to the program (the working directory): bo3.log, flushed per line so a crash keeps it
+    static FILE* f = fopen("bo3.log", "w");
+    if (f) { fprintf(f, "[%9.4f %s t%-2u] %s\n", t, level, th ? th->id : 0, buf); fflush(f); }
+    // a fatal error would otherwise just vanish (fullscreen window, then nothing)
+    if (level[0] == 'F') SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "BO3 Recomp", (std::string(buf) + "\n\nMás detalles en bo3.log (junto al .exe).").c_str(), nullptr);
 #endif
 }
 
 #include <unistd.h>
+#ifdef BO3_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);   // (clang's profile runtime: the instrumented build writes its counters here)
+#endif
 void QuickExit(int code)
 {
     fflush(stdout);
     fflush(stderr);
+#ifdef BO3_PGO_GEN
+    __llvm_profile_write_file();   // (_exit skips the runtime's atexit hook)
+#endif
     _exit(code);
 }

@@ -1,12 +1,14 @@
 # Black Ops III (Xbox 360) — Linux native static recompilation
 
+> **La versión 0.2 es la última del proyecto.** No habrá más versiones ni soporte. This is the final release: no further updates.
+
 > **Proyecto personal, muy beta.** Es más un experimento en marcha que un juego terminado: se rompe, cambia seguido y
 > hay cosas sin terminar. Para novedades, dudas y avisos de versiones nuevas: **[Discord de BO3 Recomp](https://discord.gg/zr2nxmc9E)**.
 
 
 
 Goal: run *Call of Duty: Black Ops III* (Xbox 360 version, title ID `4156091D`) natively on
-Linux, using **static recompilation** (PowerPC → C++ → x86-64), the approach used by
+Linux (and Android / iOS), using **static recompilation** (PowerPC → C++ → x86-64), the approach used by
 [Unleashed Recompiled](https://github.com/hedge-dev/UnleashedRecomp). This is not an emulator.
 
 > You must own the game. Nothing in `extracted/`, `private/`, `content/` or `ppc/` may be
@@ -14,8 +16,8 @@ Linux, using **static recompilation** (PowerPC → C++ → x86-64), the approach
 
 ## Players: install and play (releases)
 
-Download the release for your system (Linux `.tar.gz` or Android `.apk`) - it contains no game
-files. On the first run the game installs itself from **your own copy** (`runtime/src/setup.cpp`):
+Download the [release](https://github.com/arieco57/bo3-recomp/releases) for your system (Linux
+`.AppImage`, Android `.apk` or unsigned iOS `.ipa` to sideload) - it contains no game files. On the first run the game installs itself from **your own copy** (`runtime/src/setup.cpp`):
 
 - the disc image (`.iso`: Redump XGD2 / XGD3 or XISO) -> `extracted/game/`
 - the Title Update package (console `Content/0000000000000000/4156091D/000B0000/`, STFS) and the
@@ -24,7 +26,8 @@ files. On the first run the game installs itself from **your own copy** (`runtim
 
 Everything is verified by SHA-1 (the recompiled code matches exactly that disc + Title Update 1).
 Inputs are taken from the data folder, its `instalar/` folder and, on Android, `/sdcard/BO3Recomp`
-or Downloads ("all files access" is asked for). User instructions: `docs/LEEME-*.txt`.
+or Downloads ("all files access" is asked for). User instructions: [Linux](docs/LEEME-Linux.txt), [Android](docs/LEEME-Android.txt),
+[iOS](docs/LEEME-iOS.txt).
 `BO3_SETUP_YES=1` skips the dialogs (tests).
 
 ## Developers: building, releases, Discord
@@ -33,8 +36,10 @@ or Downloads ("all files access" is asked for). User instructions: `docs/LEEME-*
 2. `tools/prepare.sh` - needs your copy of the game: extracts it and recompiles the executables
    into `ppc/` (generated from the game's code: never committed).
 3. `cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ && cmake --build build`
-4. Releases: `tools/make_release.sh v0.x.y` -> `dist/v0.x.y/` (Linux tarball with static FFmpeg and
-   libstdc++ - needs glibc 2.38+ and an AVX2 CPU - and the Android APK). The online backend
+4. Releases: `tools/make_release.sh v0.x.y` -> `dist/v0.x.y/` (one Linux AppImage with static FFmpeg
+   and libstdc++ - needs glibc 2.38+ and an AVX2 CPU - and the Android APK; public builds,
+   `BO3_PUBLIC`, leave out the assets made from the game). The iOS `.ipa` is built on macOS with
+   `.github/workflows/ios-build.yml`. The online backend
    (Supabase URL + publishable key) is compiled in from `release.conf` (not in git); source builds
    have none unless `bo3recomp.ini` sets it.
 5. Publishing a GitHub release runs `.github/workflows/discord-release.yml`: it posts the notes to

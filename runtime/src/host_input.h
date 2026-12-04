@@ -17,3 +17,10 @@ void HostInputSetMouseSens(float sens);
 void HostInputMouseLookTrace(uint32_t clientState, uint32_t cmd);   // diagnostics
 void HostInputApplyLookRates(uint32_t client);   // mouse look through the client look rates
 void HostInputSetMouseRatio(float horizontalOverVertical);
+// on-screen controller (Android VirtualPad / iOS touch view): buttons (XInput mask), axes -1..1 (up positive), triggers 0..1
+void HostInputVirtualPad(uint32_t buttons, float lx, float ly, float rx, float ry, float lt, float rt);
+void HostInputVirtualLook(float yawDeg, float pitchDeg);   // swipe to aim: degrees, right / down positive
+bool HostInputPadConnected();                               // a physical gamepad is connected
+
+// Model detail option: the distance scale of the game's static-model LODs (1 = the game's own, 4 = simplified earlier; see DvarSet)
+void HostInputSetLodScale(float scale);

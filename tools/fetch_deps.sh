@@ -13,6 +13,8 @@ clone() {   # dir url commit
 }
 clone thirdparty/SDL3 https://github.com/libsdl-org/SDL.git a8589a8
 clone thirdparty/glslang https://github.com/KhronosGroup/glslang.git 83f75db
+clone thirdparty/glslang/External/spirv-tools https://github.com/KhronosGroup/SPIRV-Tools.git ef96ed763b43b59b33b31b362f09a02b729fa1c9   # (glslang's spirv-opt: known_good.json)
+clone thirdparty/glslang/External/spirv-tools/external/spirv-headers https://github.com/KhronosGroup/SPIRV-Headers.git 496543121ce6419f23d6fa5d7194ba66c36212d2
 clone thirdparty/Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers.git 88487f6
 clone thirdparty/volk https://github.com/zeux/volk.git b8f91c0
 clone thirdparty/stb https://github.com/nothings/stb.git 9600522   # stb_truetype: the Linux installer window's text

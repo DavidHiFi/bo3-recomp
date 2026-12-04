@@ -35,6 +35,7 @@ static std::string ConfigDefault(const std::string& key)
 
 #ifdef __ANDROID__
 #include <jni.h>
+#include <SDL3/SDL.h>
 // com.bo3recomp.LogUpload: the backend compiled into this build (bo3recomp.ini is read by Java)
 extern "C" JNIEXPORT jstring JNICALL Java_com_bo3recomp_LogUpload_defaultConfig(JNIEnv* env, jclass, jstring key)
 {
@@ -179,7 +180,27 @@ GUEST_IMPORT(XamLoaderLaunchTitle)
 {
     std::string name = GuestString(ARG(3));
     Log("XamLoaderLaunchTitle(\"%s\", 0x%X) from %s", name.c_str(), ARG(4), GuestBacktrace(ctx, 16).c_str());
-#ifndef __ANDROID__
+#ifdef _WIN32
+    {
+        // Windows: start the other executable next to this one (bo3_mp.exe / bo3_zm.exe) with the same
+        // arguments, then exit. Restarting itself (e.g. after signing in) re-runs this same binary.
+        int count = getenv("BO3_RELAUNCHES") ? atoi(getenv("BO3_RELAUNCHES")) : 0;
+        std::string lower = name;
+        for (auto& c : lower) c = char(tolower((unsigned char)c));
+        extern std::string HostExePath();   // hostos.cpp
+        std::string exe = HostExePath();
+        std::string dir = exe.substr(0, exe.find_last_of("\\/") + 1);
+        std::string target = lower.find("_zm") != std::string::npos ? dir + "bo3_zm.exe" : lower.find("default") != std::string::npos ? dir + "bo3_mp.exe" : exe;
+        if (count < 3 && !exe.empty() && g_argv)
+        {
+            setenv("BO3_RELAUNCHES", std::to_string(count + 1).c_str(), 1);
+            fflush(stdout);
+            extern bool HostSpawn(const std::string& exe, char** argv);   // hostos.cpp
+            if (HostSpawn(target, g_argv)) { Log("relaunch: started %s", target.c_str()); QuickExit(0); }
+            LogWarn("relaunch of %s failed", target.c_str());
+        }
+    }
+#elif !defined(__ANDROID__)
     int count = getenv("BO3_RELAUNCHES") ? atoi(getenv("BO3_RELAUNCHES")) : 0;
     char self[4096] = {};
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
@@ -194,6 +215,35 @@ GUEST_IMPORT(XamLoaderLaunchTitle)
         fflush(stdout);
         execv(target.c_str(), g_argv);
         LogWarn("relaunch of %s failed (%s)", target.c_str(), strerror(errno));
+    }
+#else
+    {
+        // Android: MP and Zombies are two activities in two processes of the same APK; asking for the
+        // other executable opens its activity (GameStart.switchTo), then this process exits.
+        std::string lower = name;
+        for (auto& c : lower) c = char(tolower((unsigned char)c));
+        bool toZm = lower.find("_zm") != std::string::npos;
+        bool toMp = !toZm && lower.find("default") != std::string::npos;
+        bool inZm = BO3_EXE_KIND[0] == 'z';
+        if ((toZm && !inZm) || (toMp && inZm))
+        {
+            JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+            jobject act = (jobject)SDL_GetAndroidActivity();
+            if (env && act)
+            {
+                jclass cls = env->GetObjectClass(act);
+                jmethodID m = env->GetMethodID(cls, "switchTo", "(Ljava/lang/String;)V");
+                if (m)
+                {
+                    jstring mode = env->NewStringUTF(toZm ? "zm" : "mp");
+                    env->CallVoidMethod(act, m, mode);
+                    Log("relaunch: opening the %s activity", toZm ? "Zombies" : "Multiplayer");
+                }
+                else LogWarn("relaunch: switchTo not found");
+                if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            }
+            usleep(300 * 1000);   // let the activity manager take the intent before this process dies
+        }
     }
 #endif
     Log("relaunch requested - exiting");
