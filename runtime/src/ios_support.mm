@@ -205,7 +205,7 @@ struct PadItem
         sq(dxp - ds, dyp, ds, PAD_DPAD_LEFT, "◀");
         sq(dxp + ds, dyp, ds, PAD_DPAD_RIGHT, "▶");
         items.push_back({ w / 2 - u * 1.2f, u * 0.8f, u * 0.8f, u * 0.375f, false, PAD_BACK, 0, "PUNT", 0xFFFFFF, 10 * s });
-        items.push_back({ w / 2 + u * 1.2f, u * 0.8f, u * 0.8f, u * 0.375f, false, PAD_START, 0, "MENÚ", 0xFFFFFF, 10 * s });
+        items.push_back({ w / 2 + u * 1.2f, u * 0.8f, u * 0.8f, u * 0.375f, false, PAD_START, 0, "MENU", 0xFFFFFF, 10 * s });
         down.assign(items.size(), false);
         return;
     }
@@ -638,17 +638,17 @@ bool IosOptionsPanel(float* v, int padMode, int online)
     ]];
 
     UILabel* title = [UILabel new];
-    title.text = es ? @"OPCIONES" : @"OPTIONS";
+    title.text = es ? @"OPTIONS" : @"OPTIONS";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont systemFontOfSize:20 weight:UIFontWeightHeavy];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [glass.contentView addSubview:title];
 
     UIButton* close = [UIButton buttonWithType:UIButtonTypeSystem];
-    if (UIButtonConfiguration* gcfg = GlassButton(es ? @"Cerrar" : @"Close")) close.configuration = gcfg;
+    if (UIButtonConfiguration* gcfg = GlassButton(es ? @"Close" : @"Close")) close.configuration = gcfg;
     else
     {
-        [close setTitle:es ? @"Cerrar" : @"Close" forState:UIControlStateNormal];
+        [close setTitle:es ? @"Close" : @"Close" forState:UIControlStateNormal];
         [close setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         close.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
         close.backgroundColor = [UIColor colorWithRed:242 / 255.0 green:107 / 255.0 blue:29 / 255.0 alpha:1];
@@ -698,23 +698,23 @@ bool IosOptionsPanel(float* v, int padMode, int online)
     static const float kScales[] = { 0.25f, 0.35f, 0.5f, 0.75f, 1.0f };
     NSInteger si = 4;
     for (int i = 0; i < 5; i++) if (fabsf(v[0] - kScales[i]) < 0.02f) si = i;
-    row(es ? @"Resolución interna" : @"Internal resolution", MakeSeg(@[ @"25%", @"35%", @"50%", @"75%", @"100%" ], si, ^(NSInteger i) { v[0] = kScales[i]; }));
+    row(es ? @"Internal resolution" : @"Internal resolution", MakeSeg(@[ @"25%", @"35%", @"50%", @"75%", @"100%" ], si, ^(NSInteger i) { v[0] = kScales[i]; }));
     row(es ? @"Contador de FPS" : @"FPS counter", MakeSeg(@[ es ? @"No" : @"Off", @"FPS", es ? @"Detallado" : @"Detailed" ], std::clamp(int(v[1]), 0, 2), ^(NSInteger i) { v[1] = float(i); }));
     static const float kLimits[] = { 30, 60, 120 };
     NSInteger li = v[2] >= 100 ? 2 : v[2] >= 45 ? 1 : 0;
-    row(es ? @"Límite de FPS" : @"FPS limit", MakeSeg(@[ @"30", @"60", @"120" ], li, ^(NSInteger i) { v[2] = kLimits[i]; }));
+    row(es ? @"FPS limit" : @"FPS limit", MakeSeg(@[ @"30", @"60", @"120" ], li, ^(NSInteger i) { v[2] = kLimits[i]; }));
     row(es ? @"Sombras" : @"Shadows", MakeSeg(@[ es ? @"Bajas" : @"Low", es ? @"Altas" : @"High", es ? @"Apagadas" : @"Off" ], std::clamp(int(v[4]), 0, 2), ^(NSInteger i) { v[4] = float(i); }));
     row(es ? @"Modelos lejanos" : @"Distant models", MakeSeg(@[ es ? @"Normales" : @"Normal", es ? @"Simplificados" : @"Simplified" ], v[8] > 0.5f ? 1 : 0, ^(NSInteger i) { v[8] = float(i); }));
-    row(es ? @"Mando en pantalla" : @"On-screen controller",
+    row(es ? @"On-screen pad" : @"On-screen controller",
         MakeSeg(@[ es ? @"Auto" : @"Auto", es ? @"Siempre" : @"Always", es ? @"Nunca" : @"Never" ], std::clamp(padMode, 0, 2), ^(NSInteger i) { v[3] = float(i); }));
-    row(es ? @"Disposición del mando" : @"Controller layout",
-        MakeSeg(@[ es ? @"Competitiva" : @"Competitive", es ? @"Clásica" : @"Classic" ], v[7] > 0.5f ? 1 : 0, ^(NSInteger i) { v[7] = float(i); }));
+    row(es ? @"Controller layout" : @"Controller layout",
+        MakeSeg(@[ es ? @"Competitiva" : @"Competitive", es ? @"Classic" : @"Classic" ], v[7] > 0.5f ? 1 : 0, ^(NSInteger i) { v[7] = float(i); }));
     UILabel* net = [UILabel new];
     net.numberOfLines = 0;
     net.textColor = [UIColor colorWithWhite:1 alpha:0.6];
     net.font = [UIFont systemFontOfSize:12];
     net.text = online >= 0 ? [NSString stringWithFormat:es ? @"Jugadores online: %d" : @"Players online: %d", online]
-                           : (es ? @"Jugadores online: (solo con cuenta online)" : @"Players online: (online account only)");
+                           : (es ? @"Players online: (online account only)" : @"Players online: (online account only)");
     [col addArrangedSubview:net];
 
     [root addSubview:shade];
@@ -864,7 +864,7 @@ bool UiForm(const std::string& title, const std::string& text, std::vector<UiFie
                 if ([label.lowercaseString containsString:@"mail"]) tf.keyboardType = UIKeyboardTypeEmailAddress;
             }];
         }
-        NSString* cancel = OptionsInSpanish() ? @"Cancelar" : @"Cancel";
+        NSString* cancel = OptionsInSpanish() ? @"Cancel" : @"Cancel";
         [ac addAction:[UIAlertAction actionWithTitle:cancel style:UIAlertActionStyleCancel handler:^(UIAlertAction*) {
             result = 0;
             dispatch_semaphore_signal(sem);
@@ -964,9 +964,9 @@ __attribute__((constructor)) static void ShortcutInit()
             ShortcutArrived(UrlKind(n.userInfo[UIApplicationLaunchOptionsURLKey]), true);   // (started by a bo3recomp:// URL from the Shortcuts app)
             // quick actions while the app is already running: the delegate method (added if SDL's delegate has none)
             // the home-screen quick actions also set from here: the static ones of the Info.plist were not shown on the user's phone
-            UIApplicationShortcutItem* zm = [[[UIApplicationShortcutItem alloc] initWithType:@"com.bo3recomp.shortcut.zm" localizedTitle:@"Zombies" localizedSubtitle:@"Iniciar en Zombies"
+            UIApplicationShortcutItem* zm = [[[UIApplicationShortcutItem alloc] initWithType:@"com.bo3recomp.shortcut.zm" localizedTitle:@"Zombies" localizedSubtitle:@"Start in Zombies"
                                                                                         icon:[UIApplicationShortcutIcon iconWithType:UIApplicationShortcutIconTypePlay] userInfo:nil] autorelease];
-            UIApplicationShortcutItem* mp = [[[UIApplicationShortcutItem alloc] initWithType:@"com.bo3recomp.shortcut.mp" localizedTitle:@"Multijugador" localizedSubtitle:@"Iniciar en Multijugador"
+            UIApplicationShortcutItem* mp = [[[UIApplicationShortcutItem alloc] initWithType:@"com.bo3recomp.shortcut.mp" localizedTitle:@"Multiplayer" localizedSubtitle:@"Start in Multiplayer"
                                                                                         icon:[UIApplicationShortcutIcon iconWithType:UIApplicationShortcutIconTypeContact] userInfo:nil] autorelease];
             [UIApplication sharedApplication].shortcutItems = @[ zm, mp ];
             id<UIApplicationDelegate> d = [UIApplication sharedApplication].delegate;

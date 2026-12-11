@@ -269,16 +269,10 @@ void GraphicsDialog(SDL_Window* w)
     for (;;)
     {
         std::string text = std::string("Sombras: ") + (s_cfg.shadows == 2 ? "Apagadas" : s_cfg.shadows ? "Altas" : "Bajas") +
-                           "\n  Altas: siempre a resolución completa, aunque bajes la resolución interna."
-                           "\n  Bajas: a la mitad (más FPS en GPUs débiles)."
-                           "\n  Apagadas: no se dibujan (lo más rápido).\n\n"
-                           "Shaders: " + (s_cfg.liteShaders ? "Livianos" : "Normales") +
-                           "\n  Livianos: matemática simplificada, más rápida en GPUs débiles y teléfonos;"
-                           "\n  en algún efecto pueden aparecer puntos negros. Se aplica al reiniciar el juego."
-                           "\n\nModelos lejanos: " + (s_cfg.lod ? "Simplificados" : "Normales") +
-                           "\n  Simplificados: los objetos lejanos usan antes sus versiones de menos detalle"
-                           "\n  (~10% menos vértices, ~5% más rápido; se nota poco). Se aplica al instante.";
-        int id = Ask(w, "Gráficos", text,
+                           "High: always full resolution, even if you lower the internal resolution.\n  Low: half (more FPS on weak GPUs).\n  Off: not drawn (fastest).\n\nShaders: " + (s_cfg.liteShaders ? "Livianos" : "Normales") +
+                           "Light: simplified math, faster on weak GPUs and phones;\n  some effects may show black dots. Applies when the game restarts.\n\nDistant models: " + (s_cfg.lod ? "Simplificados" : "Normales") +
+                           "Simplified: distant objects use their lower-detail versions earlier\n  (about 10% fewer vertices, about 5% faster; barely noticeable). Applies at once.";
+        int id = Ask(w, "Graphics", text,
                      { std::string("Sombras: ") + (s_cfg.shadows == 2 ? "Apagadas" : s_cfg.shadows ? "Altas" : "Bajas"), std::string("Shaders: ") + (s_cfg.liteShaders ? "Livianos" : "Normales"), std::string("Modelos lejanos: ") + (s_cfg.lod ? "Simplificados" : "Normales"), "Volver" });
         if (id == 0)
         {
@@ -307,10 +301,9 @@ void RenderScaleDialog(SDL_Window* w)
     std::vector<std::string> buttons;
     for (float sc : kScales) buttons.push_back(ScaleName(sc) + (sc == 1.0f ? " consola" : ""));
     buttons.push_back("Volver");
-    int id = Ask(w, "Resolución interna",
-                 "Resolución interna actual: " + ScaleName(s_cfg.renderScale) +
-                     "\n\nEs la resolución a la que se dibuja el juego (más baja = más FPS)."
-                     "\nSe aplica en el próximo cuadro.",
+    int id = Ask(w, "Internal resolution",
+                 "Current internal resolution:" + ScaleName(s_cfg.renderScale) +
+                     "This is the resolution the game draws at (lower = more FPS).\nApplies from the next frame.",
                  buttons);
     if (id < 0 || id >= int(std::size(kScales))) return;
     s_cfg.renderScale = kScales[id];
@@ -331,7 +324,7 @@ void ResolutionDialog(SDL_Window* w)
     for (auto& s : sizes) buttons.push_back(std::to_string(s.first) + "x" + std::to_string(s.second));
     buttons.push_back("Nativa (" + std::to_string(dw) + "x" + std::to_string(dh) + ")");
     buttons.push_back("Volver");
-    int id = Ask(w, "Resolución", "Resolución actual: " + ResName(w) + "\n\nElegí la resolución de salida.", buttons);
+    int id = Ask(w, "Resolution", "Current resolution:" + ResName(w) + "Pick the output resolution.", buttons);
     if (id < 0 || id == int(buttons.size()) - 1) return;
     if (id < int(sizes.size())) { s_cfg.width = sizes[id].first; s_cfg.height = sizes[id].second; }
     else s_cfg.width = s_cfg.height = 0;
@@ -459,7 +452,7 @@ void FovDialog(SDL_Window* w)
     std::vector<std::string> buttons;
     for (int v : kFovs) buttons.push_back(v == 0 ? std::string("juego") : std::to_string(v));
     buttons.push_back("Volver");
-    int id = Ask(w, "Campo de visión (FOV)",
+    int id = Ask(w, "Field of view (FOV)",
                  "FOV actual: " + (s_cfg.fov ? std::to_string(s_cfg.fov) : std::string("juego")) +
                      "\n\nSe aplica al instante (puede tardar un cuadro en notarse).",
                  buttons);
@@ -474,14 +467,13 @@ void FpsLimitDialog(SDL_Window* w)
     // Two pages: the system message box does not open with more than ~8 buttons.
     static const int kPage1[] = { 30, 60, 120, 144, 165 };
     static const int kPage2[] = { 240, 360, 480 };
-    const std::string text = "Límite actual: " + std::to_string(s_cfg.fpsLimit) +
-                             " FPS\n\nLa velocidad del juego no cambia (la simulación usa tiempo real). Por encima de 60 los FPS"
-                             "\ndependen también de la CPU: las escenas pesadas pueden no llegar al límite.";
+    const std::string text = "Current limit:" + std::to_string(s_cfg.fpsLimit) +
+                             " FPS\n\nThe game speed does not change (the simulation uses real time). Above 60, FPS\nalso depend on the CPU: heavy scenes may not reach the limit.";
     std::vector<std::string> buttons;
     for (int v : kPage1) buttons.push_back(std::to_string(v) + (v == 60 ? " (consola)" : ""));
-    buttons.push_back("Más...");
+    buttons.push_back("More...");
     buttons.push_back("Volver");
-    int id = Ask(w, "Límite de FPS", text, buttons);
+    int id = Ask(w, "FPS limit", text, buttons);
     int limit;
     if (id >= 0 && id < int(std::size(kPage1))) limit = kPage1[id];
     else if (id == int(std::size(kPage1)))
@@ -489,7 +481,7 @@ void FpsLimitDialog(SDL_Window* w)
         buttons.clear();
         for (int v : kPage2) buttons.push_back(std::to_string(v));
         buttons.push_back("Volver");
-        id = Ask(w, "Límite de FPS (alto)", text, buttons);
+        id = Ask(w, "FPS limit (high)", text, buttons);
         if (id < 0 || id >= int(std::size(kPage2))) return;
         limit = kPage2[id];
     }
@@ -508,8 +500,7 @@ void MouseDialog(SDL_Window* w)
     char cur[64];
     snprintf(cur, sizeof(cur), "%.2g", s_cfg.mouseSens);
     int id = Ask(w, "Sensibilidad del mouse",
-                 std::string("Sensibilidad actual: ") + cur + "\n\nEl mouse mueve la cámara directamente (1.0 ~ 0.055 grados por punto;"
-                 "\napuntando con clic derecho se reduce a la mitad). También: mouse_sens en bo3recomp.ini.",
+                 std::string("Sensibilidad actual: ") + cur + "The mouse moves the camera directly (1.0 ~ 0.055 degrees per point;\nright-click aiming halves it). Also: mouse_sens in bo3recomp.ini.",
                  buttons);
     if (id < 0 || id >= int(std::size(kSens))) return;
     s_cfg.mouseSens = kSens[id];
@@ -656,19 +647,19 @@ void VideoOptionsDialog(SDL_Window* w)
         // online players (refreshed every 10 s by the rendezvous): shown on every page of the menu
         const int online = RendezvousOnlineCount();
         const std::string onlineLine = online >= 0 ? "Jugadores online: " + std::to_string(online)
-                                                   : std::string("Jugadores online: (solo con cuenta online)");
-        std::string text = "Resolución interna: " + ScaleName(s_cfg.renderScale) + "\nVentana / pantalla: " + ResName(w) +
-                           "\nPantalla completa: " + (s_cfg.fullscreen ? "ON" : "OFF") +
+                                                   : std::string("Players online: (online account only)");
+        std::string text = "Internal resolution:" + ScaleName(s_cfg.renderScale) + "\nWindow / screen: " + ResName(w) +
+                           "\nFullscreen: " + (s_cfg.fullscreen ? "ON" : "OFF") +
                            "\nContador de FPS: " + kOverlayNames[s_cfg.fpsOverlay] +
-                           "\nLímite de FPS: " + std::to_string(s_cfg.fpsLimit) + "\n" + onlineLine +
-                           "\n\nLos cambios se guardan en bo3recomp.ini.\nAtajos: F1 opciones, F2 contador de FPS, F11 o Alt+Enter pantalla completa.";
+                           "FPS limit:" + std::to_string(s_cfg.fpsLimit) + "\n" + onlineLine +
+                           "Changes are saved to bo3recomp.ini.\nKeys: F1 options, F2 FPS counter, F11 or Alt+Enter fullscreen.";
 #ifdef __ANDROID__
         // always full screen, gamepad only: just the options that apply on a phone
-        text = "Resolución interna: " + ScaleName(s_cfg.renderScale) + "\nContador de FPS: " + kOverlayNames[s_cfg.fpsOverlay] +
-               "\nLímite de FPS: " + std::to_string(s_cfg.fpsLimit) + "\n" + onlineLine + "\n\nLos cambios se guardan en bo3recomp.ini.";
-        int a = Ask(w, "Opciones - BO3 Recomp", text,
-                    { "Resolución interna...", std::string("Contador de FPS: ") + kOverlayNames[s_cfg.fpsOverlay], "Límite de FPS...",
-                      std::string("Mando virtual: ") + (s_cfg.virtualPad ? "ON" : "OFF"), "Cerrar" });
+        text = "Internal resolution:" + ScaleName(s_cfg.renderScale) + "\nContador de FPS: " + kOverlayNames[s_cfg.fpsOverlay] +
+               "FPS limit:" + std::to_string(s_cfg.fpsLimit) + "\n" + onlineLine + "\n\nLos cambios se guardan en bo3recomp.ini.";
+        int a = Ask(w, "Options - BO3 Recomp", text,
+                    { "Internal resolution...", std::string("Contador de FPS: ") + kOverlayNames[s_cfg.fpsOverlay], "FPS limit...",
+                      std::string("Mando virtual: ") + (s_cfg.virtualPad ? "ON" : "OFF"), "Close" });
         if (a == 3)
         {
             s_cfg.virtualPad = !s_cfg.virtualPad;
@@ -679,9 +670,9 @@ void VideoOptionsDialog(SDL_Window* w)
         static const int kMap[] = { 1, 3, 4, 6, 6 };
         int id = a >= 0 && a < 5 ? kMap[a] : -1;
 #else
-        int id = Ask(w, "Opciones - BO3 Recomp", text,
-                     { std::string("Pantalla completa: ") + (s_cfg.fullscreen ? "ON" : "OFF"), "Resolución interna...", "Tamaño de ventana...",
-                       std::string("Contador de FPS: ") + kOverlayNames[s_cfg.fpsOverlay], "Límite de FPS...", "Mouse...", "Gráficos...", "Cerrar" });
+        int id = Ask(w, "Options - BO3 Recomp", text,
+                     { std::string("Fullscreen: ") + (s_cfg.fullscreen ? "ON" : "OFF"), "Internal resolution...", "Window size...",
+                       std::string("Contador de FPS: ") + kOverlayNames[s_cfg.fpsOverlay], "FPS limit...", "Mouse...", "Graphics...", "Close" });
 #endif
         if (id == 0) VideoOptionsSetFullscreen(w, !s_cfg.fullscreen);
         else if (id == 1) RenderScaleDialog(w);
@@ -736,11 +727,8 @@ void ShaderShareAsk()
     if (getenv("BO3_NO_ACCOUNT_PROMPT") || getenv("BO3_NO_COMMUNITY_LISTS")) return;
     if (ConfigValue("supabase_url").empty() || ConfigValue("supabase_key").empty() || !ConfigValue("share_shader_lists").empty()) return;
     const int c = UiChoice("BO3 Recomp - shaders",
-                           "\xC2\xBFQuer\xC3\xA9s ayudar a que el juego cargue m\xC3\xA1s r\xC3\xA1pido en otros equipos?\n\n"
-                           "Si aceptás, se envían a la base común las listas de shaders que usa tu equipo (solo códigos y estado de pantalla: nada del juego ni "
-                           "datos personales) y recibís las que mandaron otros con el mismo modelo.\n\n"
-                           "Si elegís \"Solo recibir\" no se envía nada, pero igual recibís las listas.",
-                           { "Aceptar (enviar y recibir)", "Solo recibir" });
+                           "Want to help the game load faster on other devices?\n\nIf you accept, the shader lists your device uses are sent to the shared database (only codes and screen state: nothing from the game or personal data) and you receive the ones sent by others with the same model.\n\nIf you pick \"Receive only\" nothing is sent, but you still receive the lists.",
+                           { "Accept (send and receive)", "Solo recibir" });
     if (c < 0) return;   // (closed: asked again next time)
     IniSetVideoKey("share_shader_lists", c == 0 ? "1" : "0");
     Log("options: shader lists: %s", c == 0 ? "share and receive" : "receive only");

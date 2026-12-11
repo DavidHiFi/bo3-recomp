@@ -61,7 +61,7 @@ void LogImpl(const char* level, const char* fmt, ...)
     static FILE* f = fopen("bo3.log", "w");
     if (f) { fprintf(f, "[%9.4f %s t%-2u] %s\n", t, level, th ? th->id : 0, buf); fflush(f); }
     // a fatal error would otherwise just vanish (fullscreen window, then nothing)
-    if (level[0] == 'F') SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "BO3 Recomp", (std::string(buf) + "\n\nMás detalles en bo3.log (junto al .exe).").c_str(), nullptr);
+    if (level[0] == 'F') SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "BO3 Recomp", (std::string(buf) + "More details in bo3.log (next to the .exe).").c_str(), nullptr);
 #endif
 }
 

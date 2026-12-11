@@ -488,7 +488,7 @@ bool VkCopyGuestMemory()
     if (!CopyGuestMemory())
     {
 #ifdef __ANDROID__
-        UiMessage("BO3 Recomp", std::string("Tu GPU / driver (") + g_vk.props.deviceName + ") todavía no es compatible: no deja reservar la memoria del juego en la GPU.\n\nMandá el archivo Descargas/BO3Recomp/bo3-*-log.txt para que lo veamos.");
+        UiMessage("BO3 Recomp", std::string("Tu GPU / driver (") + g_vk.props.deviceName + ") is not supported yet: it will not reserve the game's memory on the GPU.\n\nSend the Descargas/BO3Recomp/bo3-*-log.txt file so we can see it.");
 #endif
         Fatal("vk: cannot allocate a 512 MiB host-visible buffer for guest memory (copy mode)");
     }
@@ -506,7 +506,7 @@ void VkImportGuestMemory()
     if (false)
     {
 #ifdef __ANDROID__
-        UiMessage("BO3 Recomp", std::string("Tu GPU / driver (") + g_vk.props.deviceName + ") todavía no es compatible: no deja compartir la memoria del juego con la GPU.\n\nMandá el archivo Descargas/BO3Recomp/bo3-*-log.txt para que lo veamos.");
+        UiMessage("BO3 Recomp", std::string("Tu GPU / driver (") + g_vk.props.deviceName + ") is not supported yet: it will not share the game's memory with the GPU.\n\nSend the Descargas/BO3Recomp/bo3-*-log.txt file so we can see it.");
 #endif
         Fatal("vk: the driver neither exports dma-bufs nor imports host memory - guest memory cannot be shared");
     }
@@ -547,7 +547,7 @@ void VkImportGuestMemory()
         VkCopyGuestMemory();
         return;
 #ifdef __ANDROID__
-        UiMessage("BO3 Recomp", std::string("Tu GPU / driver (") + g_vk.props.deviceName + ") todavía no es compatible: no deja compartir la memoria del juego con la GPU.\n\nMandá el archivo Descargas/BO3Recomp/bo3-*-log.txt para que lo veamos.");
+        UiMessage("BO3 Recomp", std::string("Tu GPU / driver (") + g_vk.props.deviceName + ") is not supported yet: it will not share the game's memory with the GPU.\n\nSend the Descargas/BO3Recomp/bo3-*-log.txt file so we can see it.");
 #endif
         Fatal("vk: the driver cannot import the guest memory (memfd, shared) as host memory (%d) and does not export a dma-buf - "
               "this GPU / driver combination is not supported yet", int(r));
@@ -1186,10 +1186,10 @@ void VkInit()
     if (g_vk.props.apiVersion < VK_API_VERSION_1_1)
     {
         char msg[640];
-        snprintf(msg, sizeof(msg), "Tu GPU (%s) tiene Vulkan %u.%u y el juego necesita Vulkan 1.1 o más.\n(Vulkan del sistema: %u.%u, driver: %s, apiVersion 0x%08X)%s", g_vk.props.deviceName,
+        snprintf(msg, sizeof(msg), "Your GPU (%s) has Vulkan %u.%u and the game needs Vulkan 1.1 or newer.\n(System Vulkan: %u.%u, driver: %s, apiVersion 0x%08X)%s", g_vk.props.deviceName,
                  VK_API_VERSION_MAJOR(g_vk.props.apiVersion), VK_API_VERSION_MINOR(g_vk.props.apiVersion),
-                 VK_API_VERSION_MAJOR(loaderVersion), VK_API_VERSION_MINOR(loaderVersion), g_vk.customDriver ? "personalizado" : "del teléfono", g_vk.props.apiVersion,
-                 g_vk.customDriver ? "" : "\n\nSi es una Adreno, probá con el driver Turnip (mantené apretado el ícono > Driver de video).");
+                 VK_API_VERSION_MAJOR(loaderVersion), VK_API_VERSION_MINOR(loaderVersion), g_vk.customDriver ? "personalizado" : "of the phone", g_vk.props.apiVersion,
+                 g_vk.customDriver ? "" : "If it is an Adreno, try the Turnip driver (hold the icon > Video driver).");
         UiMessage("BO3 Recomp", msg);
         Fatal("vk: Vulkan 1.1 required (device has %u.%u)", VK_API_VERSION_MAJOR(g_vk.props.apiVersion), VK_API_VERSION_MINOR(g_vk.props.apiVersion));
     }

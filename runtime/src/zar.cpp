@@ -191,15 +191,15 @@ bool ZarExtract(const std::string& path, const std::string& outDir, std::string&
 {
     Reader r;
     r.f = FopenInput(path.c_str(), "rb");
-    if (!r.f) { err = "no se pudo abrir " + path; return false; }
+    if (!r.f) { err = "could not open" + path; return false; }
     struct Close { FILE* f; ~Close() { fclose(f); } } closer{ r.f };
     fseeko(r.f, 0, SEEK_END);
     r.size = uint64_t(ftello(r.f));
-    if (r.size < kFooterSize) { err = "archivo demasiado chico"; return false; }
+    if (r.size < kFooterSize) { err = "file too small"; return false; }
     std::vector<uint8_t> ft;
-    if (!r.ReadAt(r.size - kFooterSize, ft, kFooterSize)) { err = "no se pudo leer el final del archivo"; return false; }
-    if (BE32(ft.data() + 140) != kMagic || BE32(ft.data() + 136) != kVersion) { err = "no es un archivo ZArchive"; return false; }
-    if (BE64(ft.data() + 128) != r.size) { err = "el tamaño no coincide con el archivo (¿descarga incompleta?)"; return false; }
+    if (!r.ReadAt(r.size - kFooterSize, ft, kFooterSize)) { err = "could not read the end of the file"; return false; }
+    if (BE32(ft.data() + 140) != kMagic || BE32(ft.data() + 136) != kVersion) { err = "not a ZArchive file"; return false; }
+    if (BE64(ft.data() + 128) != r.size) { err = "the size does not match the file (incomplete download?)"; return false; }
     struct Sec { uint64_t off, size; } secs[6];
     for (int i = 0; i < 6; i++) secs[i] = { BE64(ft.data() + i * 16), BE64(ft.data() + i * 16 + 8) };
     r.dataOff = secs[0].off;
@@ -214,7 +214,7 @@ bool ZarExtract(const std::string& path, const std::string& outDir, std::string&
         r.records.push_back(rec);
     }
     if (!r.ReadAt(secs[2].off, r.names, size_t(secs[2].size)) || !r.ReadAt(secs[3].off, r.tree, size_t(secs[3].size)))
-    { err = "índice del archivo ilegible"; return false; }
+    { err = "unreadable file index"; return false; }
 
     // total size of the files, for the progress
     uint64_t total = 0, done = 0;

@@ -465,17 +465,11 @@ bool TuOk()
 bool PatchedOk() { for (auto& x : kExes) if (!Exists(std::string("private/") + x.kind + "/default_patched.xex")) return false; return true; }
 
 const char* kHowTo =
-    "Necesitás tu copia original de Call of Duty: Black Ops III para Xbox 360:\n\n"
-    "1. La imagen del disco (.iso).\n"
-    "2. El Title Update del juego (el archivo TU de la consola, en\n"
-    "   Content/0000000000000000/4156091D/000B0000/).\n"
-    "3. Los Compatibility Pack 1 y 2 (gratis en Xbox Live) y, si querés, el resto de los DLC\n"
-    "   (Content/0000000000000000/4156091D/00000002/).\n\n"
-    "Copialos a la carpeta del juego o a su carpeta \"instalar\""
+    "You need your own original copy of Call of Duty: Black Ops III for Xbox 360:\n\n1. The disc image (.iso).\n2. The game's Title Update (the TU file"
 #ifdef __ANDROID__
-    ", o a la carpeta BO3Recomp de la memoria del teléfono"
+    ", or to the BO3Recomp folder in the phone storage"
 #endif
-    " y volvé a abrir el juego. La instalación es automática.";
+    "and open the game again. The installation is automatic.";
 
 // packages in the list whose display name contains `needle`
 int CountDlcNamed(const Inputs& in, const std::string& needle)
@@ -506,7 +500,7 @@ void Tell(const std::string& text)
     if (g_report) { Log("setup: %s", text.c_str()); g_report(text.c_str(), -1); return; }
     static const bool quiet = getenv("BO3_SETUP_YES") && *getenv("BO3_SETUP_YES") == '1';
     if (quiet) { Log("setup: %s", text.c_str()); return; }
-    UiMessage("BO3 Recomp - instalación", text);
+    UiMessage("BO3 Recomp - installation", text);
 }
 
 bool Fail(const std::string& what)
@@ -578,9 +572,9 @@ bool WizardAsk(const std::string& text, const std::string& yes, const std::strin
 {
     int st = 0;
     if (IsZenity())
-        Shell("zenity --question --title='BO3 Recomp - instalación' --text='" + text + "' --ok-label='" + yes + "' --cancel-label='" + no + "'", st);
+        Shell("zenity --question --title='BO3 Recomp - installation' --text='" + text + "' --ok-label='" + yes + "' --cancel-label='" + no + "'", st);
     else
-        Shell("kdialog --title 'BO3 Recomp - instalación' --yesno '" + text + "'", st);
+        Shell("kdialog --title 'BO3 Recomp - installation' --yesno '" + text + "'", st);
     return st == 0;
 }
 
@@ -589,29 +583,27 @@ bool RunWizard(Inputs& in)
 {
     if (!DialogTool()) return false;
     std::vector<std::string> picked;
-    if (!WizardAsk("Vas a instalar Call of Duty: Black Ops III (Xbox 360) desde tu copia. "
-                   "Te voy a pedir, paso a paso:\n\n1. La imagen del disco (.zar o .iso)\n2. El Title Update del juego\n"
-                   "3. Los Compatibility Pack 1 y 2 (gratis, obligatorios) y los DLC que tengas\n\nEl proceso tarda unos minutos.",
-                   "Empezar", "Cancelar"))
+    if (!WizardAsk("You are going to install Call of Duty: Black Ops III (Xbox 360) from your copy. I will ask you, step by step:\n\n1. The disc image (.zar or .iso)\n2. The Title Update",
+                   "Empezar", "Cancel"))
         return false;
     if (!GameOk() && in.discs.empty())
     {
-        if (!WizardPick("Paso 1 de 3: la imagen del disco", "Disco de Xbox 360", "*.zar *.iso", false, picked)) return false;
+        if (!WizardPick("Step 1 of 3: the disc image", "Disco de Xbox 360", "*.zar *.iso", false, picked)) return false;
         for (auto& p : picked) Classify(in, p);
         picked.clear();
     }
     if (!TuOk() && in.updates.empty())
     {
-        if (!WizardPick("Paso 2 de 3: el Title Update (archivo de Content/0000000000000000/4156091D/000B0000/)", "Title Update", "*", false, picked))
+        if (!WizardPick("Step 2 of 3: the Title Update (file in Content/0000000000000000/4156091D/000B0000/)", "Title Update", "*", false, picked))
             return false;
         for (auto& p : picked) Classify(in, p);
         picked.clear();
     }
     if (CountDlcNamed(in, "Compatibility Pack") < 2)
     {
-        if (WizardAsk("Paso 3 de 3: elegí los Compatibility Pack 1 y 2 y, si querés, los demás DLC (archivos de Content/0000000000000000/4156091D/00000002/).",
-                      "Elegir", "Omitir") &&
-            WizardPick("Paso 3 de 3: DLC (Compatibility Pack 1 y 2 y los demás)", "DLC (STFS)", "*", true, picked))
+        if (WizardAsk("Step 3 of 3: pick Compatibility Pack 1 and 2 and, if you want, the other DLC (files in Content/0000000000000000/4156091D/00000002/).",
+                      "Choose", "Omitir") &&
+            WizardPick("Step 3 of 3: DLC (Compatibility Pack 1 and 2 and the rest)", "DLC (STFS)", "*", true, picked))
             for (auto& p : picked) Classify(in, p);
     }
     return true;
@@ -631,9 +623,8 @@ bool SetupGameData()
         Inputs local = FindInputs();
         if ((!GameOk() && local.discs.empty()) || (!TuOk() && local.updates.empty()))
         {
-            UiMessage("BO3 Recomp - instalación",
-                      "Para instalar el juego desde tu copia (carpeta BO3Recomp de la memoria del teléfono) hace falta el permiso "
-                      "\"Acceso a todos los archivos\". Activalo en la pantalla que se abre y volvé al juego.");
+            UiMessage("BO3 Recomp - installation",
+                      "To install the game from your copy (BO3Recomp folder in the phone storage) the \"Access to all files\" permission is needed. Turn it on in ");
             AndroidStorageAccess(true);
         }
     }
@@ -663,17 +654,16 @@ bool SetupGameData()
 // The installation itself, from the inputs found or chosen.
 bool Install(Inputs& in)
 {
-    if (!GameOk() && in.discs.empty()) return Fail(std::string("No se encontró la imagen del disco (.zar o .iso).\n\n") + kHowTo);
-    if (!TuOk() && in.updates.empty()) return Fail(std::string("No se encontró el Title Update del juego.\n\n") + kHowTo);
+    if (!GameOk() && in.discs.empty()) return Fail(std::string("The disc image was not found (.zar or .iso).") + kHowTo);
+    if (!TuOk() && in.updates.empty()) return Fail(std::string("The game's Title Update was not found.") + kHowTo);
 
     std::string what;
-    if (!GameOk()) what += "\n- disco: " + NameOf(in.discs[0]);
+    if (!GameOk()) what += "\n- disc: " + NameOf(in.discs[0]);
     if (!TuOk()) what += "\n- Title Update: " + NameOf(in.updates[0]);
     if (!in.dlcs.empty()) what += "\n- " + std::to_string(in.dlcs.size()) + " DLC";
     if (g_report) Report(0, "Instalando desde tu copia:" + what);
-    else Tell("Se va a instalar el juego desde tu copia:" + what +
-                  "\n\nTarda unos minutos (en el teléfono, hasta 15-20). La pantalla queda quieta mientras tanto: no cierres la app."
-                  "\nHacen falta unos 8 GB libres; después podés borrar los archivos originales.");
+    else Tell("The game will be installed from your copy:" + what +
+                  "Takes a few minutes (on the phone, up to 15-20). The screen stays still meanwhile: do not close the app.\nAbout 8 GB free are needed; afterwards you can delete");
 
     // 1. the disc
     bool discNow = false;
@@ -687,12 +677,12 @@ bool Install(Inputs& in)
         int lastPct = -1;
         bool ok = ZarExtract(in.discs[0], tmp, err, [&](uint64_t done, uint64_t total) {
             int pct = total ? int(done * 100 / total) : 100;
-            if (pct != lastPct) { lastPct = pct; Report(pct * 80 / 100, "Extrayendo el disco: " + std::to_string(pct) + "%"); }
+            if (pct != lastPct) { lastPct = pct; Report(pct * 80 / 100, "Extracting the disc: " + std::to_string(pct) + "%"); }
         });
-        if (!ok) { fs::remove_all(tmp, ec); return Fail("No se pudo extraer la imagen del disco (.zar): " + err + "\n\nSi dice \"Disk quota\" o \"No space\", falta espacio libre: hacen falta unos 8 GB.");  }
+        if (!ok) { fs::remove_all(tmp, ec); return Fail("Could not extract the disc image (.zar):" + err + "If it says \"Disk quota\" or \"No space\", free space is short: about 8 GB are needed.");  }
         fs::remove_all(kGameDir, ec);
         fs::rename(tmp, kGameDir, ec);
-        if (ec) return Fail("No se pudo terminar la extracción del disco: " + ec.message());
+        if (ec) return Fail("Could not finish extracting the disc:" + ec.message());
     }
     else if (!GameOk())
     {
@@ -700,7 +690,7 @@ bool Install(Inputs& in)
         FILE* f = FopenInput(in.discs[0].c_str(), "rb");
         uint64_t base;
         std::vector<DiscFile> files;
-        if (!f || !DiscPartition(f, base) || !DiscList(f, base, files)) { if (f) fclose(f); return Fail("No se pudo leer la imagen del disco."); }
+        if (!f || !DiscPartition(f, base) || !DiscList(f, base, files)) { if (f) fclose(f); return Fail("Could not read the disc image."); }
         std::string tmp = std::string(kGameDir) + ".part";
         std::error_code ec;
         fs::remove_all(tmp, ec);
@@ -711,28 +701,27 @@ bool Install(Inputs& in)
         for (auto& df : files)
         {
             if (df.path.find("..") != std::string::npos) continue;
-            if (!CopyRange(f, df.offset, df.size, tmp + "/" + df.path)) { fclose(f); return Fail("Error extrayendo " + df.path + " (¿espacio libre?)."); }
+            if (!CopyRange(f, df.offset, df.size, tmp + "/" + df.path)) { fclose(f); return Fail("Error extrayendo " + df.path + "(free space?)."); }
             done += df.size;
             int pct = total ? int(done * 100 / total) : 100;
-            if (pct != lastPct) { lastPct = pct; Report(pct * 80 / 100, "Extrayendo el disco: " + std::to_string(pct) + "%"); }
+            if (pct != lastPct) { lastPct = pct; Report(pct * 80 / 100, "Extracting the disc: " + std::to_string(pct) + "%"); }
         }
         fclose(f);
         fs::create_directories(fs::path(kGameDir).parent_path(), ec);
         fs::rename(tmp, kGameDir, ec);
-        if (ec) return Fail("No se pudo terminar la extracción del disco: " + ec.message());
+        if (ec) return Fail("Could not finish extracting the disc:" + ec.message());
     }
     for (auto& x : kExes)
         if (FileSha1(std::string(kGameDir) + "/" + x.xex) != x.xexSha)
         {
             std::error_code ec;
             if (discNow) fs::remove_all(kGameDir, ec);   // just extracted from a wrong image: do not keep 8 GB of it
-            return Fail(std::string("El disco no es la versión soportada (") + x.xex + " distinto). Hace falta Call of Duty: "
-                        "Black Ops III de Xbox 360 (la versión usada para el port)." + (discNow ? "" : " Borrá la carpeta extracted para instalar otra imagen."));
+            return Fail(std::string("The disc is not the supported version (") + x.xex + " mismatch). Call of Duty: Black Ops III for Xbox 360 is required (the version used for the port)." + (discNow ? "" : "Delete the extracted folder to install another image."));
         }
 
     // 2. the title update. One already in place that is not the supported version (an earlier
     // attempt with another TU) is replaced, or it would block every later attempt.
-    Report(82, "Instalando el Title Update");
+    Report(82, "Installing Title Update");
     if (!TuOk() && fs::exists(kTuDir))
     {
         std::error_code ec;
@@ -742,7 +731,7 @@ bool Install(Inputs& in)
     if (!TuOk() && IsDir(in.updates[0]))
     {
         std::string err;
-        if (!PlaceDir(in.updates[0], kTuDir, err)) return Fail("No se pudo copiar la carpeta del Title Update: " + err);
+        if (!PlaceDir(in.updates[0], kTuDir, err)) return Fail("Could not copy the Title Update folder:" + err);
         WriteContentHeader("000B0000", "tu00000001_00000000", 0xB0000, u"Title Update 1");
         Log("setup: title update installed (folder)");
     }
@@ -752,9 +741,9 @@ bool Install(Inputs& in)
         std::string err, tmp = std::string(kTuDir) + ".part";
         std::error_code ec;
         fs::remove_all(tmp, ec);
-        if (!s.Open(in.updates[0]) || !s.Extract(tmp, err)) return Fail("No se pudo leer el Title Update: " + err);
+        if (!s.Open(in.updates[0]) || !s.Extract(tmp, err)) return Fail("Could not read the Title Update:" + err);
         fs::rename(tmp, kTuDir, ec);
-        if (ec) return Fail("No se pudo instalar el Title Update: " + ec.message());
+        if (ec) return Fail("Could not install the Title Update:" + ec.message());
         WriteContentHeader("000B0000", "tu00000001_00000000", 0xB0000, s.displayName);
         Log("setup: title update installed");
     }
@@ -763,9 +752,7 @@ bool Install(Inputs& in)
         {
             std::error_code ec;
             fs::remove_all(kTuDir, ec);   // not kept: the next attempt installs the chosen one
-            return Fail(std::string("El Title Update no es la versión soportada (") + x.xexp + " distinto). Hace falta el Title Update "
-                        "\"TU 8\" de Xbox 360: un archivo tu00000001_00000000 de 116.740.096 bytes (SHA-1 "
-                        "5a0dae7c141baba68cb3bde8a93cd3ee4c7300f6).");
+            return Fail(std::string("The Title Update is not the supported version (") + x.xexp + " mismatch). Title Update \"TU 8\" from Xbox 360 is required: a tu00000001_00000000 file of 116,740,096 bytes (SHA-1 5a0dae7c141baba68cb3bde8a93cd3ee4c7300f6).");
         }
 
     // 3. DLC (optional). The free Compatibility Packs get their console folder names whatever the
@@ -809,11 +796,11 @@ bool Install(Inputs& in)
     for (auto& r : kRequired)
         if (!Exists(std::string(kDlcDir) + "/" + r.folder)) missing += std::string("\n- ") + r.name + " (" + r.folder + ")";
     if (!missing.empty())
-        return Fail("Faltan los paquetes de compatibilidad (gratis en Xbox Live, el juego no arranca sin ellos):" + missing +
-                    "\n\nCopialos desde Content/0000000000000000/4156091D/00000002/ de tu consola, junto al resto, y volvé a abrir el juego.");
+        return Fail("The compatibility packs are missing (free on Xbox Live, the game will not start without them):" + missing +
+                    "Copy them from Content/0000000000000000/4156091D/00000002/ on your console, with the rest, and open the game again.");
 
     // 4. the executables with the title update applied
-    Report(92, "Aplicando el Title Update a los ejecutables");
+    Report(92, "Applying Title Update to executables");
     for (auto& x : kExes)
     {
         std::string out = std::string("private/") + x.kind + "/default_patched.xex";
@@ -822,13 +809,13 @@ bool Install(Inputs& in)
         if (!ReadFileBytes(std::string(kGameDir) + "/" + x.xex, xex) || !ReadFileBytes(std::string(kTuDir) + "/" + x.xexp, patch))
             return Fail(std::string("No se pudo leer ") + x.xex);
         auto r = XexPatcher::apply(xex.data(), xex.size(), patch.data(), patch.size(), patched, false);
-        if (r != XexPatcher::Result::Success) return Fail(std::string("No se pudo aplicar el Title Update a ") + x.xex + " (" + std::to_string(int(r)) + ").");
+        if (r != XexPatcher::Result::Success) return Fail(std::string("Could not apply the Title Update to") + x.xex + " (" + std::to_string(int(r)) + ").");
         if (!WriteFileBytes(out, patched.data(), patched.size())) return Fail("No se pudo escribir " + out);
         if (FileSha1(out) != x.patchedSha) return Fail(std::string("El ejecutable resultante no coincide (") + x.kind + ").");
         Log("setup: %s ready", out.c_str());
     }
-    Report(100, "Instalación terminada");
-    if (!g_report) Tell("Instalación terminada. Ya podés borrar la imagen del disco y los paquetes originales si querés.");
+    Report(100, "Installation finished");
+    if (!g_report) Tell("Installation finished. You can delete the disc image and the original packages if you want.");
     return true;
 }
 
@@ -887,19 +874,19 @@ bool SetupGameDataFrom(const std::vector<std::pair<std::string, std::string>>& f
         Classify(in, f.first);
         if (in.discs.size() + in.updates.size() + in.dlcs.size() == before)
         {
-            bool ok = Fail("\"" + f.second + "\" no es un archivo de Black Ops III para Xbox 360 (ni imagen de disco, ni Title Update, ni paquete de contenido).");
+            bool ok = Fail("\"" + f.second + "\" is not a Black Ops III Xbox 360 file (not a disc image, not a Title Update, not a content pack).");
             g_report = nullptr;
             return ok;
         }
     }
     Log("setup: chosen: %zu disc image(s), %zu title update(s), %zu DLC package(s)", in.discs.size(), in.updates.size(), in.dlcs.size());
     bool ok;
-    if (in.discs.empty() && !GameOk()) ok = Fail("Falta la imagen del disco (.iso o .zar).");
-    else if (in.updates.empty() && !TuOk()) ok = Fail("Falta el Title Update.");
+    if (in.discs.empty() && !GameOk()) ok = Fail("The disc image is missing (.iso or .zar).");
+    else if (in.updates.empty() && !TuOk()) ok = Fail("Title Update missing.");
     else if (!Exists(std::string(kDlcDir) + "/A92CACF8DF6D9DB1C32970035A6B8B63B09C2F1641") && CountDlcNamed(in, "Compatibility Pack 1") < 1)
-        ok = Fail("Falta el Compatibility Pack 1 (o el archivo elegido no es ese paquete).");
+        ok = Fail("Compatibility Pack 1 is missing (or the chosen file is not that package).");
     else if (!Exists(std::string(kDlcDir) + "/4FD64D1A99FF002F54CEE0FE922808E1D2D21A5341") && CountDlcNamed(in, "Compatibility Pack 2") < 1)
-        ok = Fail("Falta el Compatibility Pack 2 (o el archivo elegido no es ese paquete).");
+        ok = Fail("Compatibility Pack 2 is missing (or the chosen file is not that package).");
     else ok = Install(in);
     g_report = nullptr;
     return ok;

@@ -68,7 +68,7 @@ bool TakeSession(const HttpResponse& r)
 // Supabase error text of a reply (for the dialogs)
 std::string ErrorText(const HttpResponse& r)
 {
-    if (!r.status) return "Sin conexión: " + r.error;
+    if (!r.status) return "No connection: " + r.error;
     for (const char* k : { "msg", "error_description", "message", "error" })
     {
         std::string v = JsonField(r.body, k);
@@ -103,36 +103,36 @@ bool CreateAccount()
     std::string err;
     for (;;)
     {
-        std::vector<UiField> f = { { "Nombre de usuario (3-15: letras, números, _)" }, { "Contraseña (mínimo 6)", true },
-                                   { "Repetir contraseña", true }, { "Email (para recuperar la contraseña)" } };
-        if (!UiForm("Crear cuenta - BO3 Online", (err.empty() ? std::string() : err + "\n\n") +
-                    "El nombre de usuario es tu nombre en el juego y no se puede repetir.", f)) return false;
+        std::vector<UiField> f = { { "Username (3-15: letters, numbers, _)" }, { "Password (at least 6)", true },
+                                   { "Repeat password", true }, { "Email (to recover the password)" } };
+        if (!UiForm("Sign up - BO3 Online", (err.empty() ? std::string() : err + "\n\n") +
+                    "The username is your name in the game and cannot be repeated.", f)) return false;
         std::string name = Trim(f[0].value), pass = f[1].value, email = Trim(f[3].value);
-        if (!ValidName(name)) { err = "Nombre inválido: entre 3 y 15 caracteres, solo letras, números y _."; continue; }
-        if (pass.size() < 6) { err = "La contraseña tiene que tener al menos 6 caracteres."; continue; }
-        if (pass != f[2].value) { err = "Las contraseñas no coinciden."; continue; }
-        if (email.find('@') == std::string::npos || email.find('.') == std::string::npos) { err = "Email inválido."; continue; }
+        if (!ValidName(name)) { err = "Invalid name: 3 to 15 characters, letters, numbers and _ only."; continue; }
+        if (pass.size() < 6) { err = "The password must be at least 6 characters."; continue; }
+        if (pass != f[2].value) { err = "The passwords do not match."; continue; }
+        if (email.find('@') == std::string::npos || email.find('.') == std::string::npos) { err = "Invalid email."; continue; }
         HttpResponse av = HttpRequest("POST", s_url + "/rest/v1/rpc/username_available", H(), "{\"p_username\":\"" + JsonEscape(name) + "\"}");
         if (av.status != 200) { err = ErrorText(av); continue; }
-        if (av.body.find("true") == std::string::npos) { err = "El nombre \"" + name + "\" ya está en uso."; continue; }
+        if (av.body.find("true") == std::string::npos) { err = "The name \"" + name + "\" already taken."; continue; }
         HttpResponse su = HttpRequest("POST", s_url + "/auth/v1/signup", H(),
                                       "{\"email\":\"" + JsonEscape(email) + "\",\"password\":\"" + JsonEscape(pass) + "\",\"data\":{\"username\":\"" + JsonEscape(name) + "\"}}");
         if (!TakeSession(su))
         {
-            err = su.status == 200 ? std::string("La cuenta necesita confirmar el email (desactivá \"Confirm email\" en Supabase).") : ErrorText(su);
-            if (err.find("already") != std::string::npos) err = "Ese email ya tiene una cuenta: usá \"Ya tengo cuenta\".";
+            err = su.status == 200 ? std::string("The account must confirm the email (turn off \"Confirm email\" in Supabase).") : ErrorText(su);
+            if (err.find("already") != std::string::npos) err = "That email has an account: use \"I already have one\".";
             continue;
         }
         HttpResponse pr = HttpRequest("POST", s_url + "/rest/v1/profiles", H(s_token), "{\"username\":\"" + JsonEscape(name) + "\"}");
         if (pr.status < 200 || pr.status >= 300)
         {
-            err = pr.status == 409 ? "El nombre \"" + name + "\" ya está en uso." : ErrorText(pr);
+            err = pr.status == 409 ? "The name \"" + name + "\" already taken." : ErrorText(pr);
             s_token.clear();
             continue;
         }
         s_username = name;
         Log("account: created \"%s\"", name.c_str());
-        UiMessage("BO3 Online", "Cuenta creada. ¡Bienvenido, " + name + "!");
+        UiMessage("BO3 Online", "Account created. Welcome, " + name + "!");
         return true;
     }
 }
@@ -142,8 +142,8 @@ bool SignIn()
     std::string err;
     for (;;)
     {
-        std::vector<UiField> f = { { "Nombre de usuario" }, { "Contraseña", true } };
-        if (!UiForm("Iniciar sesión - BO3 Online", err.empty() ? "Tu nombre de usuario y contraseña." : err, f)) return false;
+        std::vector<UiField> f = { { "Username" }, { "Password", true } };
+        if (!UiForm("Sign in - BO3 Online", err.empty() ? "Your username and password." : err, f)) return false;
         std::string name = Trim(f[0].value);
         HttpResponse r = HttpRequest("POST", s_url + "/rest/v1/rpc/resolve_login", H(),
                                      "{\"p_username\":\"" + JsonEscape(name) + "\",\"p_password\":\"" + JsonEscape(f[1].value) + "\"}");
@@ -187,20 +187,19 @@ std::string RecoveryLinkToken(const std::string& text)
 // the new password can be set here.
 bool Recover()
 {
-    std::vector<UiField> f = { { "Email de la cuenta" } };
-    if (!UiForm("Recuperar contraseña", "Te vamos a mandar un código o un link por email.", f)) return false;
+    std::vector<UiField> f = { { "Account email" } };
+    if (!UiForm("Recover password", "We will send you a code or a link by email.", f)) return false;
     std::string email = Trim(f[0].value);
     HttpResponse r = HttpRequest("POST", s_url + "/auth/v1/recover", H(), "{\"email\":\"" + JsonEscape(email) + "\"}");
-    if (r.status != 200) { UiMessage("Recuperar contraseña", "No se pudo enviar el email: " + ErrorText(r)); return false; }
+    if (r.status != 200) { UiMessage("Recover password", "Could not send the email: " + ErrorText(r)); return false; }
     std::string err;
     for (;;)
     {
-        std::vector<UiField> g = { { "Código o link del email" }, { "Contraseña nueva (mínimo 6)", true }, { "Repetir contraseña", true } };
-        if (!UiForm("Recuperar contraseña", (err.empty() ? std::string() : err + "\n\n") +
-                    "Revisá tu email (también la carpeta de spam). Si te llegó un link, no lo abras: copialo "
-                    "(mantené apretado o clic derecho > Copiar enlace) y pegalo acá.", g)) return false;
-        if (g[1].value.size() < 6) { err = "La contraseña tiene que tener al menos 6 caracteres."; continue; }
-        if (g[1].value != g[2].value) { err = "Las contraseñas no coinciden."; continue; }
+        std::vector<UiField> g = { { "Code or link from email" }, { "New password (at least 6)", true }, { "Repeat password", true } };
+        if (!UiForm("Recover password", (err.empty() ? std::string() : err + "\n\n") +
+                    "Check your email (also the spam folder). If you got a link, do not open it: copy it (hold it or right-click > Copy link) and paste it here.", g)) return false;
+        if (g[1].value.size() < 6) { err = "The password must be at least 6 characters."; continue; }
+        if (g[1].value != g[2].value) { err = "The passwords do not match."; continue; }
         const std::string link = RecoveryLinkToken(g[0].value);
         HttpResponse v = HttpRequest("POST", s_url + "/auth/v1/verify", H(), link.empty()
             ? "{\"type\":\"recovery\",\"email\":\"" + JsonEscape(email) + "\",\"token\":\"" + JsonEscape(Trim(g[0].value)) + "\"}"
@@ -208,14 +207,14 @@ bool Recover()
         if (!TakeSession(v))
         {
             LogWarn("account: recovery verify failed (%d, %s) %s", v.status, link.empty() ? "code" : "link", ErrorText(v).c_str());
-            err = link.empty() ? "Código incorrecto o vencido." : "El link ya se usó o venció (abrirlo lo gasta). Pedí otro email y copiá el link sin abrirlo.";
+            err = link.empty() ? "Wrong or expired code." : "Link used or expired (opening uses it). Request another email, copy the link without opening.";
             continue;
         }
         HttpResponse u = HttpRequest("PUT", s_url + "/auth/v1/user", H(s_token), "{\"password\":\"" + JsonEscape(g[1].value) + "\"}");
         if (u.status != 200) { err = ErrorText(u); continue; }
         HttpResponse pr = HttpRequest("GET", s_url + "/rest/v1/profiles?select=username", H(s_token), "");
         s_username = JsonField(pr.body, "username");
-        UiMessage("Recuperar contraseña", "Listo, contraseña cambiada." + (s_username.empty() ? std::string() : " Usuario: " + s_username));
+        UiMessage("Recover password", "Done, password changed." + (s_username.empty() ? std::string() : " User: " + s_username));
         return true;
     }
 }
@@ -241,8 +240,8 @@ bool AccountInit(const std::string& url, const std::string& key)
     // (the launcher app handles the account: its from_launcher file in the data folder skips this prompt)
     if (known && !getenv("BO3_NO_ACCOUNT_PROMPT") && access("from_launcher", F_OK) != 0)
     {
-        std::string who = s_skip ? "Sin cuenta online." : "Cuenta: " + s_username;
-        int c = UiChoice("BO3 Online", who, { s_skip ? "Continuar sin cuenta" : "Continuar", s_skip ? "Iniciar sesión" : "Cambiar de cuenta" });
+        std::string who = s_skip ? "No online account." : "Cuenta: " + s_username;
+        int c = UiChoice("BO3 Online", who, { s_skip ? "Continue as guest" : "Continue", s_skip ? "Sign in" : "Switch account" });
         if (c == 1)
         {
             s_skip = false;
@@ -257,9 +256,8 @@ bool AccountInit(const std::string& url, const std::string& key)
     for (;;)
     {
         int c = UiChoice("BO3 Online",
-                         "Para el modo online y guardar tu progreso en la nube necesitás una cuenta.\n\n"
-                         "El nombre de usuario es tu nombre en el juego.",
-                         { "Crear cuenta", "Ya tengo cuenta", "Olvidé mi contraseña", "Ahora no" });
+                         "You need an account for online play and cloud saves of your progress.\n\nThe username is your name in the game.",
+                         { "Sign up", "I already have an account", "Forgot my password", "Not now" });
         bool ok = c == 0 ? CreateAccount() : c == 1 ? SignIn() : c == 2 ? Recover() : false;
         if (ok) { s_skip = false; Save(); return true; }
         if (c == 3) { s_skip = true; Save(); Log("account: skipped (delete account.txt to be asked again)"); return false; }
