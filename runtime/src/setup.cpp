@@ -588,7 +588,7 @@ bool RunWizard(Inputs& in)
         return false;
     if (!GameOk() && in.discs.empty())
     {
-        if (!WizardPick("Step 1 of 3: the disc image", "Disco de Xbox 360", "*.zar *.iso", false, picked)) return false;
+        if (!WizardPick("Step 1 of 3: the disc image", "Xbox 360 disc", "*.zar *.iso", false, picked)) return false;
         for (auto& p : picked) Classify(in, p);
         picked.clear();
     }
@@ -757,7 +757,7 @@ bool Install(Inputs& in)
 
     // 3. DLC (optional). The free Compatibility Packs get their console folder names whatever the
     // file is called (a file chosen on the phone arrives without its original name).
-    Report(86, "Instalando los paquetes de contenido");
+    Report(86, "Installing the content packages");
     for (auto& p : in.dlcs)
     {
         if (IsDir(p))
@@ -811,7 +811,7 @@ bool Install(Inputs& in)
         auto r = XexPatcher::apply(xex.data(), xex.size(), patch.data(), patch.size(), patched, false);
         if (r != XexPatcher::Result::Success) return Fail(std::string("Could not apply the Title Update to") + x.xex + " (" + std::to_string(int(r)) + ").");
         if (!WriteFileBytes(out, patched.data(), patched.size())) return Fail("No se pudo escribir " + out);
-        if (FileSha1(out) != x.patchedSha) return Fail(std::string("El ejecutable resultante no coincide (") + x.kind + ").");
+        if (FileSha1(out) != x.patchedSha) return Fail(std::string("The resulting executable does not match (") + x.kind + ").");
         Log("setup: %s ready", out.c_str());
     }
     Report(100, "Installation finished");
