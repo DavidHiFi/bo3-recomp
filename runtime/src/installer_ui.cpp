@@ -156,7 +156,7 @@ struct Pick
 const char* kTitles[4] = { "Imagen del disco", "Title Update", "Compatibility Pack 1", "Compatibility Pack 2" };
 const char* kHints[4] = {
     "Tu disco de Black Ops III para Xbox 360: .iso, .zar o .zip.",
-    "El TU 8 (archivo tu00000001_00000000), su .zip o la carpeta extraída.",
+    "TU 8 (file tu00000001_00000000), its .zip or the extracted folder.",
     "Paquete gratuito de Xbox Live: archivo, .zip o carpeta. La carpeta 00000002 instala todos los DLC que tenga.",
     "El otro paquete gratuito (o la misma carpeta 00000002)." };
 const char* kWrong[4] = { "No es una imagen de disco de Black Ops III (.iso o .zar).", "No es el Title Update de Black Ops III.",
@@ -267,7 +267,7 @@ public:
         SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable);
         int w = int(initW * cs), h = int(initH * cs);
         if (usable.h > 0) h = std::min(h, usable.h - int(60 * cs));
-        win = SDL_CreateWindow("BO3 Recomp - Instalación", w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        win = SDL_CreateWindow("BO3 Recomp - Installation", w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (!win) { LogWarn("installer: window: %s", SDL_GetError()); return false; }
         SetAppIcon(win);
         ren = SDL_CreateRenderer(win, nullptr);
@@ -584,7 +584,7 @@ public:
                     Log("installer: unzipping %s", p.path.c_str());
                     if (!Unzip(p.path, dst))
                     {
-                        Progress(("No se pudo descomprimir \"" + p.name + "\" (¿espacio libre? ¿archivo dañado?).").c_str(), -1);
+                        Progress(("No se pudo descomprimir \"" + p.name + "\" (free space? damaged file?).").c_str(), -1);
                         ok = false;
                         break;
                     }
@@ -651,7 +651,7 @@ public:
             bool done = isExtra ? (!extra.empty() && std::all_of(extra.begin(), extra.end(), [](const Pick& e) { return e.ok; }))
                                 : (p->ok || p->installed);
             std::string title = isExtra ? "Otros DLC (opcional)" : kTitles[i];
-            std::string hint = isExtra ? "Packs de mapas y demás contenido: varios archivos (o .zip) a la vez, o una carpeta." : kHints[i];
+            std::string hint = isExtra ? "Map packs and other content: several files (or .zip) at once, or a folder." : kHints[i];
             std::string label;
             Rgb lc = SUB;
             if (isExtra)
@@ -660,7 +660,7 @@ public:
                 std::string err;
                 for (auto& e : extra) if (!e.ok) { bad++; err = e.err; }
                 if (extra.empty()) label = "Ninguno";
-                else if (bad) { label = err + (bad > 1 ? " (y " + std::to_string(bad - 1) + " más)" : ""); lc = ERR; }
+                else if (bad) { label = err + (bad > 1 ? " (y " + std::to_string(bad - 1) + " more)" : ""); lc = ERR; }
                 else { label = std::to_string(extra.size()) + " elegido(s)"; lc = OK; }
             }
             else if (!p->err.empty()) { label = (p->name.empty() ? "" : p->name + ": ") + p->err; lc = ERR; }
@@ -1987,7 +1987,7 @@ public:
             Text(F_CARD, x0 + ip, y + ip, T("The game is not installed yet", "Falta instalar el juego"), TEXT);
             TextBlock(F_SMALL, x0 + ip, y + ip + f[F_CARD].lineH + 4 * k, colW - 2 * ip - 190 * k,
                       T("Done once: pick the files of your own copy of Black Ops III and they are converted.",
-                        "Se hace una sola vez: elegís los archivos de tu copia de Black Ops III y se convierten."), SUB);
+                        "Done once: pick the files from your Black Ops III copy and they are converted."), SUB);
             if (Button(x0 + colW - ip - 170 * k, y + (h - 42 * k) / 2, 170 * k, 42 * k, T("Install now", "Instalar ahora"), true, true)) { tab = 4; scroll = 0; }
             y += h + 14 * k;
         }
@@ -2017,7 +2017,7 @@ public:
         yy += TextBlock(F_SMALL, x0 + ip, yy, wl - 2 * ip,
                         signedIn ? T("Your name in the game. Your progress is saved in the cloud.", "Tu nombre en el juego. Tu progreso se guarda en la nube.")
                                  : T("With an account you play online and your progress is saved in the cloud. The username is your name in the game.",
-                                     "Con una cuenta jugás online y se guarda tu progreso en la nube. El nombre de usuario es tu nombre en el juego."), SUB);
+                                     "With an account you play online and progress is saved in the cloud. The username is your name in the game."), SUB);
         yy += 12 * k;
         std::string url = ConfigValue("supabase_url"), key = ConfigValue("supabase_key");
         auto act = [&](int a) {
@@ -2129,7 +2129,7 @@ public:
             if (Tile(x0 + w2 + gap, y, w1, th, T("LANGUAGE", "IDIOMA"), T("Language of this launcher (not of the game)", "Idioma de este lanzador (no del juego)"), IC_LANG)) settingsPage = 3;
             y += th + 14 * k;
             Text(F_SMALL, x0, y, T("Changes apply the next time you open the game (inside it they change with F1).",
-                                   "Los cambios se aplican la próxima vez que abras el juego (también se cambian dentro, con F1)."), SUB);
+                                   "Changes apply the next time you open the game (they can also be changed inside, with F1)."), SUB);
             maxBottom = std::max(maxBottom, y + f[F_SMALL].lineH);
             return;
         }
